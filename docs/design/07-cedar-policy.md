@@ -54,9 +54,70 @@ ToolCall(tenant, server, tool, arguments)                          (policy/model
 - `fs-move-needs-approval`: moves within `/sandbox`, each approved by a human (step 9).
 - `fs-never-env-files`: forbid any path with a `.env` part (`.env`, `prod.ENV`, `.env.local`), in any argument, whatever else permits it.
 
+## Views and functions: the database role has to finish the job
+
+**What the policy guarantees:** every table named in the query text is in an allowed schema, and every function is one the parser knows.
+
+**What it cannot know:** what a name stands for. `SELECT * FROM analytics.some_view` is allowed even if the view reads `secret`, because the view's body is in the database and not in the query. No parser can fix this.
+
+Taking away the role's rights on `secret` is not enough either. Seen on Postgres 18.6, with a role that has no rights on `secret` but `SELECT` on everything in `analytics`:
+
+| In `analytics`, reading `secret` | Leaks? | What closes it |
+|---|---|---|
+| Plain view | yes, it reads with its **owner's** rights | no `SELECT` on it, or `security_invoker` |
+| View with `security_invoker = true` | no, it reads with the caller's rights | already closed, unless the caller or `PUBLIC` has `SELECT` on the secret table. A missing `USAGE` on the schema does not help here |
+| Materialized view | yes, it is a stored copy, and `security_invoker` does not exist for it | no `SELECT` on it |
+| `SECURITY DEFINER` function | yes, and `PUBLIC` may run every new function by default | no `EXECUTE` for `PUBLIC` |
+| Partitioned table with a partition in `secret` | yes, only the parent's rights are checked | no `SELECT` on the parent |
+
+So grant tables and views **by name**, never with `ON ALL TABLES IN SCHEMA`, which includes views. Run this in the SQL server's database as the administrator, with your own names (`tests/integration/test_sql_role.py` runs this exact text):
+
+```sql
+CREATE ROLE sql_reader LOGIN;  -- then set its password, for example with \password in psql
+
+-- PUBLIC is every role, so its rights would be sql_reader's too. Name every schema you have.
+REVOKE ALL ON ALL TABLES IN SCHEMA analytics, public, secret FROM PUBLIC;
+REVOKE EXECUTE ON ALL ROUTINES IN SCHEMA analytics, public, secret FROM PUBLIC;
+-- Covers only what the role running this creates later. Repeat with FOR ROLE for other owners.
+ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON ROUTINES FROM PUBLIC;
+
+GRANT USAGE ON SCHEMA analytics, public TO sql_reader;
+GRANT SELECT ON analytics.orders TO sql_reader;
+ALTER VIEW analytics.order_notes SET (security_invoker = true);
+GRANT SELECT ON analytics.order_notes TO sql_reader;
+```
+
+The `REVOKE`s also hit other applications that relied on `PUBLIC`, so grant those what they need first. `sql_reader` must stay out of other roles (above all `pg_read_all_data`), own nothing and not be a superuser.
+
+**What still needs an administrator.** A grant says who may read an object, not what the object reads. `CREATE OR REPLACE VIEW` without the option silently drops `security_invoker` and keeps the grant, so the hole is open again. A granted materialized view or partitioned table is a decision to publish its rows. Run this after every schema change. Each row needs a reason to exist:
+
+```sql
+WITH allowed (schema) AS (VALUES ('analytics'), ('public')),
+links (from_class, from_id, to_class, to_id) AS (
+    SELECT 'pg_class'::regclass, r.ev_class, d.refclassid, d.refobjid  -- views, both kinds
+    FROM pg_rewrite r JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
+    WHERE d.refclassid IN ('pg_class'::regclass, 'pg_proc'::regclass)
+    UNION
+    SELECT 'pg_class'::regclass, inhparent, 'pg_class'::regclass, inhrelid FROM pg_inherits
+)
+SELECT source.identity AS object, target.identity AS reaches
+FROM links,
+    pg_identify_object(from_class, from_id, 0) AS source,
+    pg_identify_object(to_class, to_id, 0) AS target
+WHERE source.schema IN (TABLE allowed)
+    AND (target.schema NOT IN (TABLE allowed) OR to_class = 'pg_proc'::regclass)
+UNION
+SELECT p.oid::regprocedure::text, 'SECURITY DEFINER: read its body'
+FROM pg_proc p WHERE p.prosecdef AND p.pronamespace::regnamespace::text IN (TABLE allowed)
+ORDER BY object, reaches;
+```
+
+It shows one step at a time, so a chain of views appears as its links. It cannot see inside a function's body, which is why any view that calls your own function is listed. It also misses SQL passed as text to a built-in function (`query_to_xml`), direct reads of core catalogs such as `pg_authid`, and foreign tables: check materialized views and foreign tables by hand.
+
 ## Known gaps (on purpose)
 
 - **SELECT is not the same as harmless**, even with known functions only: a heavy join can still hurt. The demo SQL server (step 10) must run every query in a `READ ONLY` transaction with a statement timeout, as a role without `dblink`, `lo_*` or `pg_read_*`; policy is one layer, not the only one.
+- **The `schemas` fact is about names only.** A view can reach further, see the section above.
 - **No Cedar schema validation** yet: a typo in an attribute name becomes a runtime evaluation error (which denies), not a startup error.
 - **Path facts only for known argument names** (`path`, `paths`, `file`, `files`, `source`, `destination`, …). A write tool whose path argument has another name is denied (no path to check); a read tool is not, so a server with unusual names needs its own policy or a new name in `policy/facts.py`.
 - Symlinks inside `/sandbox` pointing outside it are the filesystem server's job to refuse; normalization is purely textual.
