@@ -31,7 +31,13 @@ from llm_gateway.cache.model import (
     cache_key,
     lexically_compatible,
 )
-from llm_gateway.cache.ports import AnswerStore, Embedder, Neighbour
+from llm_gateway.cache.ports import (
+    AnswerStore,
+    AnswerStoreUnavailableError,
+    Embedder,
+    EmbedderUnavailableError,
+    Neighbour,
+)
 from llm_gateway.chat.model import ChatRequest, CompletionChunk, Origin, Usage
 from llm_gateway.chat.ports import ChunkStream
 from llm_gateway.routing.breaker import BreakerState, CircuitBreaker
@@ -237,13 +243,22 @@ class SemanticCache:
             outcome_recorded = True
             return result
         except Exception as error:
-            logger.warning("semantic cache bypassed (%s): %s", breaker.name, type(error).__name__)
+            logger.warning("semantic cache bypassed (%s): %s", breaker.name, _reason(error))
             breaker.record_failure()
             outcome_recorded = True
             return None
         finally:
             if not outcome_recorded:
                 breaker.release(permit)
+
+
+def _reason(error: Exception) -> str:
+    """For the log. Our own errors say what to do about them; any other error gives only its
+    type, because its text can quote a tenant's question."""
+    kind = type(error).__name__
+    if isinstance(error, AnswerStoreUnavailableError | EmbedderUnavailableError):
+        return f"{kind}: {error}"
+    return kind
 
 
 async def replay(hit: Hit) -> ChunkStream:

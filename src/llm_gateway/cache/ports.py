@@ -37,8 +37,10 @@ class AnswerStore(Protocol):
 
 
 class EmbedderUnavailableError(Exception):
-    """The embedding model could not be reached or answered badly."""
+    """The embedding model could not be reached or answered badly. The message is logged, so it
+    never quotes the text that was embedded."""
 
 
 class AnswerStoreUnavailableError(Exception):
-    """The vector store (Qdrant) could not be reached or answered badly."""
+    """The vector store (Qdrant) could not be reached or answered badly. The message is logged,
+    so it never quotes a question or an answer."""

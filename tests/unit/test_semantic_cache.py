@@ -1,4 +1,5 @@
 import dataclasses
+from collections.abc import Sequence
 from typing import Any
 from uuid import UUID
 
@@ -11,6 +12,7 @@ from llm_gateway.cache.model import (
     CacheDirectives,
     cache_key,
 )
+from llm_gateway.cache.ports import AnswerStoreUnavailableError, Neighbour
 from llm_gateway.cache.semantic import (
     CACHE_PROVIDER,
     CacheSettings,
@@ -244,6 +246,34 @@ async def test_a_down_store_is_a_bypass_and_repeated_failures_open_the_circuit()
     assert results == [None] * 4
     assert len(embedder.calls) == 2  # threshold 2: then the store's open circuit skips it all
     assert observer.results == [LookupResult.UNAVAILABLE] * 4
+
+
+class MisconfiguredStore(InMemoryAnswerStore):
+    async def nearest(self, *_: Any) -> Sequence[Neighbour]:
+        raise AnswerStoreUnavailableError("wrong size. Drop the collection.")
+
+
+class LeakyStore(InMemoryAnswerStore):
+    async def nearest(self, *_: Any) -> Sequence[Neighbour]:
+        raise RuntimeError("the question was: my salary")
+
+
+async def test_the_operator_is_told_why_the_cache_is_bypassed_and_what_to_do(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    await a_cache(store=MisconfiguredStore()).look_up(ACME, asking(), CacheDirectives())
+
+    assert "wrong size. Drop the collection." in caplog.text
+
+
+async def test_an_error_nobody_wrote_for_the_log_is_logged_by_type_only(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A library's message can quote the request, so a tenant's question could end up in it.
+    await a_cache(store=LeakyStore()).look_up(ACME, asking(), CacheDirectives())
+
+    assert "RuntimeError" in caplog.text
+    assert "salary" not in caplog.text
 
 
 async def test_a_slow_embedder_is_given_up_on_at_the_timeout() -> None:
