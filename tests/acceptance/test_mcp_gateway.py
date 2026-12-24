@@ -380,6 +380,19 @@ def held_until(settings: Settings, status: str, count: int = 1) -> list[str]:
     raise AssertionError(f"no held call became {status}: {asyncio.run(read())}")
 
 
+def audited_ends_of_holds(settings: Settings, count: int) -> list[dict[str, Any]]:
+    """How `count` held calls ended, by the audit chain. It is written after the hold is closed
+    in the store, when the waiting replica next looks, so a closed hold doesn't mean it's there."""
+    deadline = time.monotonic() + APPROVAL_TIMEOUT_S
+    while True:
+        payloads, verification = audit_trail(settings)
+        ends = [p["details"] for p in payloads if p["action"] == "tool.call.approval"]
+        if len(ends) >= count or time.monotonic() > deadline:
+            assert verification.ok
+            return ends
+        time.sleep(0.05)
+
+
 def test_a_client_that_hangs_up_abandons_its_held_call(
     gateway: Gateway, services: Settings, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -423,13 +436,11 @@ def test_a_client_that_cancels_and_stays_connected_abandons_its_held_calls(
 
     for code, _, err in asyncio.run(gives_up_twice()):
         assert code == 1 and "already abandoned: the client cancelled the call" in err
-    assert gateway.fs.calls == []
-    payloads, verification = audit_trail(services)
-    assert verification.ok
-    ends = [p["details"] for p in payloads if p["action"] == "tool.call.approval"]
+    ends = audited_ends_of_holds(services, 2)
     assert [(e["status"], e["note"]) for e in ends] == [
         ("abandoned", "the client cancelled the call")
     ] * 2
+    assert gateway.fs.calls == []
 
 
 def test_a_cancel_works_at_another_replica_and_only_for_the_calls_own_tenant(
