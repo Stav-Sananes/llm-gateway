@@ -120,4 +120,29 @@ approvals = Table(
     Index("ix_approvals_status_tenant_id", "status", "tenant_id"),
 )
 
+# One row per upstream tool, shared by all tenants: the definition a human approved, and the
+# latest different one seen. Definitions are TEXT, byte for byte what the fingerprint hashes.
+tool_pins = Table(
+    "tool_pins",
+    metadata,
+    Column("server", Text, nullable=False),
+    Column("tool", Text, nullable=False),
+    Column("approved_fingerprint", Text),
+    Column("approved_definition", Text),
+    Column("approved_by", Text),
+    Column("approved_at", DateTime(timezone=True)),
+    Column("pending_fingerprint", Text),
+    Column("pending_definition", Text),
+    Column("pending_seen_at", DateTime(timezone=True)),
+    PrimaryKeyConstraint("server", "tool"),
+    CheckConstraint(
+        "num_nulls(approved_fingerprint, approved_definition, approved_by, approved_at) IN (0, 4)",
+        name="ck_tool_pins_approved_whole",
+    ),
+    CheckConstraint(
+        "num_nulls(pending_fingerprint, pending_definition, pending_seen_at) IN (0, 3)",
+        name="ck_tool_pins_pending_whole",
+    ),
+)
+
 TENANT_NAME_UNIQUE = "uq_tenants_name"

@@ -103,10 +103,10 @@ async def version(url: str) -> str:
 
 async def test_a_database_one_release_behind_is_brought_up_to_date(fresh_postgres: str) -> None:
     # The everyday upgrade: an older schema must be migrated, never mistaken for a newer one.
-    migrate_to(fresh_postgres, "0003")
+    migrate_to(fresh_postgres, "0004")
 
     assert migrate(fresh_postgres) == Migrated()
-    assert await version(fresh_postgres) == "0004"
+    assert await version(fresh_postgres) == "0005"
 
 
 async def test_a_migration_waiting_for_a_table_lock_gives_up_instead_of_queueing(
