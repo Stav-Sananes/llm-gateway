@@ -2,22 +2,25 @@
 
 One short-lived client session per operation: simple, nothing to reconnect, and every
 operation is bounded by one deadline. (A pooled session per server is a later optimisation.)
+
+A failed call is reported as never sent only when that is certain. Anything else may have run.
 """
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
 import anyio
 import httpx2
-from mcp import ClientSession, types
+from mcp import ClientSession, MCPError, types
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared._httpx_utils import create_mcp_http_client
 
 from llm_gateway.tools.model import (
     SEPARATOR,
+    OutcomeUnknownError,
     ToolResult,
     ToolSpec,
     UnknownToolError,
@@ -26,6 +29,8 @@ from llm_gateway.tools.model import (
 )
 
 logger = logging.getLogger(__name__)
+
+_MAX_CAUSE_CHARS = 200  # an MCP error code is the server's to choose
 
 
 class HttpMcpUpstreams:
@@ -52,25 +57,30 @@ class HttpMcpUpstreams:
 
     async def call(self, server: str, tool: str, arguments: Mapping[str, Any]) -> ToolResult:
         url = self._url(server)
+        delivery = _Delivery()
+        answer: types.CallToolResult | None = None
         try:
             with anyio.fail_after(self._timeout_s):
-                async with self._session(url) as session:
-                    result = await session.call_tool(tool, dict(arguments))
+                async with self._session(url, delivery) as session:
+                    answer = await _call_tool(session, tool, arguments)
         except Exception as error:
-            raise UpstreamUnavailableError(f"{server}: {type(error).__name__}") from error
-        if not isinstance(result, types.CallToolResult):
-            raise UpstreamUnavailableError(f"{server}: unexpected result {type(result).__name__}")
+            cause = f"{server}: {delivery.cause_of(error)}"
+            if answer is None:
+                if delivery.may_have_begun:
+                    raise OutcomeUnknownError(cause) from error
+                raise UpstreamUnavailableError(cause) from error
+            logger.warning("MCP server answered, then its session failed to close: %s", cause)
         return ToolResult(
             content=tuple(
-                block.model_dump(mode="json", exclude_none=True) for block in result.content
+                block.model_dump(mode="json", exclude_none=True) for block in answer.content
             ),
-            is_error=bool(result.is_error),
-            structured_content=result.structured_content,
+            is_error=answer.is_error,
+            structured_content=answer.structured_content,
         )
 
     async def _tools_of(self, server: str) -> list[ToolSpec]:
         with anyio.fail_after(self._timeout_s):
-            async with self._session(self._url(server)) as session:
+            async with self._session(self._url(server), _Delivery()) as session:
                 listed = await session.list_tools()
         return [ToolSpec(server, t.name, t.description, t.input_schema) for t in listed.tools]
 
@@ -81,12 +91,73 @@ class HttpMcpUpstreams:
             raise UnknownToolError(f"no MCP server named {server!r}") from None
 
     @asynccontextmanager
-    async def _session(self, url: str) -> AsyncIterator[ClientSession]:
+    async def _session(self, url: str, delivery: "_Delivery") -> AsyncIterator[ClientSession]:
         timeout = httpx2.Timeout(self._timeout_s, connect=min(self._timeout_s, 2.0))
         async with (
             create_mcp_http_client(timeout=timeout) as http_client,
             streamable_http_client(url, http_client=http_client) as (read, write),
             ClientSession(read, write, read_timeout_seconds=self._timeout_s) as session,
         ):
+            http_client.event_hooks = {
+                "request": [delivery.on_request],
+                "response": [delivery.on_response],
+            }
             await session.initialize()
             yield session
+
+
+async def _call_tool(
+    session: ClientSession, tool: str, arguments: Mapping[str, Any]
+) -> types.CallToolResult:
+    """`session.call_tool` without its check of the result against the server's output schema.
+
+    The server writes both, so the check proves nothing. It runs the server's regexes on our
+    event loop, and it sends a second request (`tools/list`) that can fail after the call ran.
+    """
+    params = types.CallToolRequestParams(name=tool, arguments=dict(arguments))
+    return await session.send_request(types.CallToolRequest(params=params), types.CallToolResult)
+
+
+class _Delivery:
+    """Watches one session's HTTP traffic to learn how far its tool call got."""
+
+    def __init__(self) -> None:
+        self.may_have_begun = False
+        self._refused_with: int | None = None
+
+    async def on_request(self, request: httpx2.Request) -> None:
+        if b"tools/call" in request.content:
+            request.extensions["trace"] = self._on_call_progress
+
+    async def on_response(self, response: httpx2.Response) -> None:
+        if response.request.method == "POST" and response.status_code >= 400:
+            self._refused_with = response.status_code
+
+    async def _on_call_progress(self, event: str, _: Mapping[str, Any]) -> None:
+        # httpcore names each step. Only opening the connection is sure to come before the
+        # first byte of the request, so every other step, known or not, counts as sending.
+        if not event.startswith("connection."):
+            self.may_have_begun = True
+
+    def cause_of(self, error: Exception) -> str:
+        """What went wrong, for the audit chain: types and codes only, because the text of an
+        error can quote the server, at any length and with secrets in it."""
+        causes = list(dict.fromkeys(_name(leaf) for leaf in _leaves(error)))
+        if self._refused_with is not None:
+            causes.append(f"HTTP {self._refused_with}")
+        return ", ".join(causes)[:_MAX_CAUSE_CHARS]
+
+
+def _leaves(error: BaseException) -> Iterator[BaseException]:
+    """The errors that task groups wrapped in (nested) exception groups."""
+    if isinstance(error, BaseExceptionGroup):
+        for inner in error.exceptions:
+            yield from _leaves(inner)
+    else:
+        yield error
+
+
+def _name(error: BaseException) -> str:
+    if isinstance(error, MCPError):
+        return f"MCP error {error.code}"
+    return type(error).__name__

@@ -20,6 +20,7 @@ from llm_gateway.tools.gateway import (
     result_fingerprint,
 )
 from llm_gateway.tools.model import (
+    OutcomeUnknownError,
     ToolLimits,
     ToolResult,
     ToolSpec,
@@ -36,15 +37,18 @@ OK = ToolResult(content=({"type": "text", "text": "done"},))
 
 
 class FakeUpstreams:
-    """Behaves as HttpMcpUpstreams does: an unknown server raises UnknownToolError, an
-    unreachable one UpstreamUnavailableError."""
+    """Behaves as HttpMcpUpstreams does: an unknown server raises UnknownToolError, and
+    `failure` is raised instead of answering."""
 
     def __init__(
-        self, result: ToolResult = OK, fails: bool = False, servers: tuple[str, ...] = ("sql", "fs")
+        self,
+        result: ToolResult = OK,
+        failure: Exception | None = None,
+        servers: tuple[str, ...] = ("sql", "fs"),
     ) -> None:
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
         self._result = result
-        self._fails = fails
+        self._failure = failure
         self._servers = servers
 
     async def list_tools(self) -> Sequence[ToolSpec]:
@@ -54,8 +58,8 @@ class FakeUpstreams:
         if server not in self._servers:
             raise UnknownToolError(f"no MCP server named {server!r}")
         self.calls.append((server, tool, dict(arguments)))
-        if self._fails:
-            raise UpstreamUnavailableError(f"{server}: ConnectError")
+        if self._failure is not None:
+            raise self._failure
         return self._result
 
 
@@ -191,7 +195,7 @@ async def test_a_call_to_an_unconfigured_server_is_an_error_and_audited() -> Non
 
     result = await gateway.call(ACME, "nope__query", {})
 
-    assert result == ToolResult.error("nope__query is unavailable.")
+    assert result == ToolResult.error("nope__query is unavailable. The call was not sent.")
     _, failed = await actions(store)
     assert failed["action"] == "tool.call.failed"
     assert failed["details"] == {"tool": "nope__query", "error": "no MCP server named 'nope'"}
@@ -235,13 +239,54 @@ async def test_an_oversized_result_is_withheld_but_fingerprinted() -> None:
     assert completed["details"]["result_sha256"] == result_fingerprint(big)["result_sha256"]
 
 
-async def test_an_unreachable_upstream_is_an_error_result_and_audited() -> None:
-    gateway, _, store = a_gateway(FixedPolicy(Decision.ALLOW), FakeUpstreams(fails=True))
+NEVER_SENT = UpstreamUnavailableError("fs: ConnectError")
+NO_ANSWER = OutcomeUnknownError("fs: ReadError")
+NOT_SENT_MESSAGE = "fs__write_file is unavailable. The call was not sent."
+MAY_HAVE_RUN_MESSAGE = (
+    "fs__write_file may have run: the call was sent, but no usable answer came back "
+    "(fs: ReadError). Check whether it took effect before calling it again."
+)
 
-    result = await gateway.call(ACME, "sql__query", {"sql": "SELECT 1"})
 
-    assert result == ToolResult.error("sql__query is unavailable.")
-    assert [a["action"] for a in await actions(store)] == ["tool.call.decided", "tool.call.failed"]
+async def test_a_call_that_was_never_sent_is_audited_as_failed_and_the_client_told_so() -> None:
+    gateway, _, store = a_gateway(FixedPolicy(Decision.ALLOW), FakeUpstreams(failure=NEVER_SENT))
+
+    result = await gateway.call(ACME, "fs__write_file", {"path": "/sandbox/a"})
+
+    assert result == ToolResult.error(NOT_SENT_MESSAGE)
+    _, failed = await actions(store)
+    assert failed["action"] == "tool.call.failed"
+    assert failed["details"] == {"tool": "fs__write_file", "error": "fs: ConnectError"}
+
+
+async def test_a_call_that_may_have_run_is_audited_and_reported_as_such() -> None:
+    gateway, _, store = a_gateway(FixedPolicy(Decision.ALLOW), FakeUpstreams(failure=NO_ANSWER))
+
+    result = await gateway.call(ACME, "fs__write_file", {"path": "/sandbox/a"})
+
+    assert result == ToolResult.error(MAY_HAVE_RUN_MESSAGE)
+    _, unknown = await actions(store)
+    assert unknown["action"] == "tool.call.outcome_unknown"
+    assert unknown["details"] == {
+        "tool": "fs__write_file",
+        "error": "fs: ReadError",
+        "may_have_run": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("failure", "message"), [(NEVER_SENT, NOT_SENT_MESSAGE), (NO_ANSWER, MAY_HAVE_RUN_MESSAGE)]
+)
+async def test_the_client_hears_what_happened_even_if_the_outcome_cannot_be_audited(
+    failure: Exception, message: str
+) -> None:
+    # Not "the call was not made", which is what an unaudited decision means.
+    store = BrokenAuditStore(works_for=1)
+    gateway, _, _ = a_gateway(FixedPolicy(Decision.ALLOW), FakeUpstreams(failure=failure), store)
+
+    result = await gateway.call(ACME, "fs__write_file", {"path": "/sandbox/a"})
+
+    assert result == ToolResult.error(message)
 
 
 @pytest.mark.parametrize("name", ["query", "__query", "sql__", ""])

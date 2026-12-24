@@ -38,7 +38,11 @@ class UnknownToolError(Exception):
 
 
 class UpstreamUnavailableError(Exception):
-    """An upstream MCP server could not be reached or didn't answer in time."""
+    """The call was never sent to the upstream MCP server, so it did not run."""
+
+
+class OutcomeUnknownError(Exception):
+    """The call was sent, or may have been, and no usable answer came back: it may have run."""
 
 
 class ArgumentsTooLargeError(Exception):

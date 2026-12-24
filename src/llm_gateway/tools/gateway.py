@@ -8,9 +8,13 @@
         └► allowed → upstream ─► audit the outcome
 
 The decision is written to the audit chain *before* the call runs; if that write fails, the
-call doesn't run and the client gets an error result. Once the upstream has run, the result
-is returned even if its outcome can't be audited: reporting a failure would invite a retry
-of a call that already happened.
+call doesn't run and the client gets an error result. Once the call has been sent, the client
+hears what is known about it even if the outcome can't be audited: reporting a failure would
+invite a retry of a call that already happened. The outcome is one of
+
+    tool.call.completed        the upstream answered
+    tool.call.failed           the call was never sent
+    tool.call.outcome_unknown  it was sent, or may have been, without a usable answer
 """
 
 import hashlib
@@ -32,6 +36,7 @@ from llm_gateway.policy.ports import PolicyEngine
 from llm_gateway.tenancy.model import Tenant
 from llm_gateway.tools.model import (
     ArgumentsTooLargeError,
+    OutcomeUnknownError,
     ToolLimits,
     ToolResult,
     ToolSpec,
@@ -163,14 +168,29 @@ class ToolGateway:
         try:
             result = await self._upstreams.call(call.server, call.tool, call.arguments)
         except (UnknownToolError, UpstreamUnavailableError) as error:
-            await self._audit.record(
-                tenant.id, "tool.call.failed", {"tool": call.qualified_name, "error": str(error)}
+            logger.warning("tool call %s not sent: %s", call.qualified_name, error)
+            await self._record_outcome(tenant, call, "tool.call.failed", {"error": str(error)})
+            return ToolResult.error(f"{call.qualified_name} is unavailable. The call was not sent.")
+        except OutcomeUnknownError as error:
+            logger.warning("tool call %s may have run: %s", call.qualified_name, error)
+            await self._record_outcome(
+                tenant,
+                call,
+                "tool.call.outcome_unknown",
+                {"error": str(error), "may_have_run": True},
             )
-            logger.warning("tool call %s failed: %s", call.qualified_name, error)
-            return ToolResult.error(f"{call.qualified_name} is unavailable.")
+            return ToolResult.error(
+                f"{call.qualified_name} may have run: the call was sent, but no usable answer "
+                f"came back ({error}). Check whether it took effect before calling it again."
+            )
         fingerprint = result_fingerprint(result)
         withheld = fingerprint["result_bytes"] > self._limits.max_result_bytes
-        await self._record_outcome(tenant, call, result, fingerprint | {"withheld": withheld})
+        await self._record_outcome(
+            tenant,
+            call,
+            "tool.call.completed",
+            {"is_error": result.is_error, "withheld": withheld} | fingerprint,
+        )
         if withheld:
             return ToolResult.error(
                 f"{call.qualified_name} returned {fingerprint['result_bytes']} bytes; "
@@ -179,17 +199,13 @@ class ToolGateway:
         return result
 
     async def _record_outcome(
-        self, tenant: Tenant, call: ToolCall, result: ToolResult, details: dict[str, Any]
+        self, tenant: Tenant, call: ToolCall, action: str, details: dict[str, Any]
     ) -> None:
         try:
-            await self._audit.record(
-                tenant.id,
-                "tool.call.completed",
-                {"tool": call.qualified_name, "is_error": result.is_error} | details,
-            )
+            await self._audit.record(tenant.id, action, {"tool": call.qualified_name} | details)
         except _AUDIT_FAILURES as error:
-            # The call ran and its decision is on the chain; only the outcome is missing.
-            logger.error("tool call %s ran, outcome not audited: %s", call.qualified_name, error)
+            # The decision is on the chain; only the outcome is missing.
+            logger.error("%s of %s not audited: %s", action, call.qualified_name, error)
 
 
 def result_fingerprint(result: ToolResult) -> dict[str, Any]:

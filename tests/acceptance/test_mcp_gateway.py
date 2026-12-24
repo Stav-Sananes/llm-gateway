@@ -17,7 +17,14 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared._httpx_utils import create_mcp_http_client
 from sqlalchemy import select
 
-from harness.fake_mcp import McpCallLog, create_fake_fs_server, create_fake_sql_server, slowed
+from harness.fake_mcp import (
+    McpCallLog,
+    Trouble,
+    create_fake_fs_server,
+    create_fake_sql_server,
+    slowed,
+    troubled_fs,
+)
 from llm_gateway.audit.log import AuditLog, Verification
 from llm_gateway.cli import main as cli
 from llm_gateway.config import Settings
@@ -290,8 +297,38 @@ def test_the_configured_upstream_timeout_is_the_one_applied(services: Settings) 
             started = time.monotonic()
             _, [result] = mcp(gateway, ("sql__query", {"sql": "SELECT * FROM analytics.orders"}))
 
-    assert text(result) == "sql__query is unavailable."
+    assert text(result) == "sql__query is unavailable. The call was not sent."
     assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize(
+    ("trouble", "outcome", "told"),
+    [
+        (Trouble.BREAKS_ITS_SCHEMA, "tool.call.completed", "written"),
+        (Trouble.LISTING_FAILS, "tool.call.completed", "written"),
+        (Trouble.DROPS_AFTER_RUNNING, "tool.call.outcome_unknown", "may have run"),
+        (Trouble.GONE_BEFORE_THE_CALL, "tool.call.failed", "The call was not sent."),
+    ],
+)
+def test_a_call_that_ran_is_never_recorded_or_reported_as_if_it_did_not(
+    services: Settings, trouble: Trouble, outcome: str, told: str
+) -> None:
+    write = {"path": "/sandbox/a", "content": "pay 100"}
+    with (
+        troubled_fs(trouble) as fs,
+        running_gateway(services, mcp_servers={"fs": fs.url}) as gateway,
+    ):
+        headers = MCP_HEADERS | {"Authorization": f"Bearer {gateway.api_key}"}
+        params = {"name": "fs__write_file", "arguments": write}
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+        response = httpx.post(gateway.url, json=call, headers=headers, timeout=CLIENT_TIMEOUT_S)
+
+    assert told in response.json()["result"]["content"][0]["text"]
+    ran = trouble is not Trouble.GONE_BEFORE_THE_CALL
+    assert fs.log.calls == ([("write_file", write)] if ran else [])
+    payloads, verification = audit_trail(services)
+    assert verification.ok
+    assert [p["action"] for p in payloads] == ["tool.call.decided", outcome]
 
 
 def held_until(settings: Settings, status: str) -> str:

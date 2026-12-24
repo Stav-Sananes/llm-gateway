@@ -12,5 +12,10 @@ class UpstreamServers(Protocol):
         ...
 
     async def call(self, server: str, tool: str, arguments: Mapping[str, Any]) -> ToolResult:
-        """Raises UnknownToolError (no such server) or UpstreamUnavailableError."""
+        """The server's answer, if one arrived.
+
+        Raises UnknownToolError (no such server) or UpstreamUnavailableError only when the call
+        was certainly not sent, and OutcomeUnknownError whenever it may have run. Their messages
+        go on the audit chain: they name the cause and never quote the server.
+        """
         ...

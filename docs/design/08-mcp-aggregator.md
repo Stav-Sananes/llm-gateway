@@ -19,7 +19,10 @@ MCP client ──POST /mcp (Streamable HTTP, Bearer gw_…)──► _BearerAuth
            ALLOW             → HttpMcpUpstreams.call ─► upstream MCP server
                                  AuditLog.record("tool.call.completed", is_error, result size + SHA-256,
                                                  withheld)   result over 1 MiB → withheld, error result
-                                 or "tool.call.failed" → error result "<tool> is unavailable."
+                                 or "tool.call.failed" (never sent) → error result "<tool> is unavailable.
+                                                 The call was not sent."
+                                 or "tool.call.outcome_unknown" (may_have_run) → error result
+                                                 "<tool> may have run: … Check whether it took effect …"
 ```
 
 `tools/` (the use case) imports no MCP SDK; `providers/mcp_upstreams.py` and `http/mcp_endpoint.py` are the only places that do.
@@ -31,6 +34,9 @@ MCP client ──POST /mcp (Streamable HTTP, Bearer gw_…)──► _BearerAuth
 | **Tools are namespaced `server__tool`**; server names may not contain `__` or end in `_`. | Two servers can both have a `query` tool; the name must say which one, and policies key on the server. | Merging by name: collisions decide which server runs. |
 | **Audit the decision before forwarding**, synchronously; an audit failure stops the call (the client gets an `isError` result, not a protocol error). | "Every tool call is audited" must hold even when the gateway crashes mid-call. An unaudited call is worse than a refused one. | Auditing after the call, or asynchronously: a crash loses the record of a call that ran. |
 | **Once the upstream has run, return its result even if the outcome can't be audited** (logged as an error). | The decision is already on the chain. Reporting a failure would make the client retry a write or a move that already happened. | Failing the call: a double write, and the chain still shows only the decision. |
+| **Three outcomes, not two**: answered, never sent, unknown. "Never sent" needs proof: the HTTP client had not got past opening the connection for the `tools/call` request. A timeout, a dropped connection, an HTTP error, a JSON-RPC error or an unreadable answer after that point is unknown. | "Failed" invites a retry, and a retry of a write that ran happens twice. A wrong "unknown" costs one check, a wrong "failed" costs a double write. | One "unavailable" for everything. |
+| **Don't validate results against the tool's output schema**, and don't mark them. The adapter calls the SDK's `send_request`, because `call_tool` always validates. | The upstream writes both the schema and the result, so a mismatch only shows that it disagrees with itself. The check ran the upstream's regexes on our event loop (one froze every tenant for 7 s) and sent a `tools/list` that could fail after a good call. Clients never see the output schema, so the gateway promises nothing about it. | Validating in a thread: Python can't stop a runaway regex there either. |
+| **Failure causes on the chain are error types and codes** (`fs: ConnectError`, `fs: MCP error -32603, HTTP 503`), at most 200 characters, never the error's text. | The text can quote the upstream, at any length and with secrets in it. | Storing the message and relying on redaction, which only knows some secret formats. |
 | **Refuse arguments over 64 KiB before the policy runs**, and decide in a worker thread. | Deriving facts parses SQL; a 3.5 MB query took 7.7 s and froze every tenant's requests while it ran. | Uncapped: one tenant stalls the replica. |
 | **Withhold results over 1 MiB** (still fingerprinted and audited). | A `SELECT *` can return hundreds of MB, which the gateway would hold twice (content and structured content). | Passing it through. |
 | **`/mcp` takes POST only.** | In stateless JSON mode GET (a server-to-client SSE stream) and DELETE (end a session) serve nothing, and each open GET stream held a task forever. | The SDK's GET/POST/DELETE. |
@@ -62,6 +68,7 @@ The MCP rate limit has its own bucket, apart from the chat limit (04), and like 
 - **`tools/list` shows every tool**, including ones the tenant's policy would always deny; filtering needs policies that can be evaluated without arguments.
 - **The result cap applies after the result is received**: an upstream can still make the gateway hold a big response in memory once. A byte limit on the upstream HTTP stream would stop it earlier.
 - **DNS-rebinding protection is off** in the SDK's transport (`security_settings=None`). Bearer auth already blocks a browser without the key; set allowed hosts in the deploy config (step 10).
+- **An upstream's JSON-RPC error reaches the client as a code only**, reported as "may have run". The SDK uses the same error type for errors it makes up itself (a bad status, a cut stream), so the two can't be told apart.
 - **Only tools**: resources, prompts and sampling from upstream servers aren't aggregated.
 - **Demo servers** (the SQL server in a read-only transaction, the filesystem server confined to `/sandbox`) and their Compose wiring come with the demo in step 10; tests use fake servers in `harness/fake_mcp.py`.
 
@@ -71,3 +78,4 @@ The MCP rate limit has its own bucket, apart from the chat limit (04), and like 
 2. *Why is a policy denial a successful MCP response with `isError`, not an error?*
 3. *One upstream MCP server hangs. What does a client calling another server's tool see?*
 4. *The audit write after a tool call fails. Why does the client still get the result?*
+5. *The connection drops after a write was sent. What do you tell the client, and why not "failed"?*
