@@ -30,7 +30,7 @@ from llm_gateway.tools.model import (
     UpstreamUnavailableError,
 )
 from llm_gateway.tools.pinning import FirstSight, PinStore, definition_of
-from tests.support.approvals import InMemoryApprovalStore
+from tests.support.approvals import FakeCaller, InMemoryApprovalStore
 from tests.support.in_memory_audit_store import InMemoryAuditStore
 from tests.support.in_memory_pin_store import InMemoryPinStore
 
@@ -380,7 +380,7 @@ async def a_held_call(
     result: list[ToolResult] = []
 
     async def call() -> None:
-        result.append(await gateway.call(ACME, "fs__move_file", MOVE))
+        result.append(await gateway.call(ACME, "fs__move_file", MOVE, FakeCaller()))
 
     with anyio.fail_after(2):
         async with anyio.create_task_group() as tasks:

@@ -67,6 +67,12 @@ class Authenticator:
                 await self._cache.refresh(key_hash, tenant)
         return tenant
 
+    async def still_valid(self, key_hash: str, tenant: Tenant) -> bool:
+        """Whether this key opens this tenant now. Asks the store and never the cache, whose
+        answer can be older than a revocation. Raises TenantStoreUnavailableError."""
+        found = await self._store.tenant_for_key(key_hash)
+        return found is not None and found.id == tenant.id
+
     async def _stored_tenant(self, key_hash: str) -> Tenant:
         tenant = await self._store.tenant_for_key(key_hash)
         if tenant is None:

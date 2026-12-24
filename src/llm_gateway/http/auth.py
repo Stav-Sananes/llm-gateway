@@ -11,12 +11,17 @@ from llm_gateway.tenancy.model import Tenant
 TenantDependency = Callable[..., Awaitable[Tenant]]
 
 
-async def tenant_for_header(authenticator: Authenticator, authorization: str | None) -> Tenant:
-    """Raises InvalidApiKeyError (or TenantStoreUnavailableError when Postgres is down)."""
+def bearer_key(authorization: str | None) -> str:
+    """The key as presented, not yet checked. Raises InvalidApiKeyError if there is none."""
     scheme, _, key = (authorization or "").partition(" ")
     if scheme.lower() != "bearer" or not key.strip():
         raise InvalidApiKeyError("missing bearer API key")
-    return await authenticator.authenticate(key.strip())
+    return key.strip()
+
+
+async def tenant_for_header(authenticator: Authenticator, authorization: str | None) -> Tenant:
+    """Raises InvalidApiKeyError (or TenantStoreUnavailableError when Postgres is down)."""
+    return await authenticator.authenticate(bearer_key(authorization))
 
 
 def bearer_tenant(authenticator: Authenticator) -> TenantDependency:

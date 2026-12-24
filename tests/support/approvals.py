@@ -1,4 +1,4 @@
-"""List-backed ApprovalStore for tests, with the same rules as Postgres."""
+"""For tests: an ApprovalStore with the same rules as Postgres, and the client of a held call."""
 
 from collections.abc import Sequence
 from dataclasses import replace
@@ -13,6 +13,28 @@ from llm_gateway.approvals.ports import (
     ApprovalUnavailableError,
     TooManyPendingError,
 )
+from llm_gateway.tenancy.ports import TenantStoreUnavailableError
+
+
+class FakeCaller:
+    """A client with a valid key, until a test says otherwise."""
+
+    cancel_ref = None
+
+    def __init__(self) -> None:
+        self.left = False
+        self.valid = True
+        self.store_down = False
+        self.answers_after_s = 0.0
+
+    def has_left(self) -> bool:
+        return self.left
+
+    async def key_still_valid(self) -> bool:
+        await anyio.sleep(self.answers_after_s)
+        if self.store_down:
+            raise TenantStoreUnavailableError("connection to 10.0.0.5 refused")
+        return self.valid
 
 
 class InMemoryApprovalStore:

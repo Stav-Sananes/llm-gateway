@@ -16,7 +16,7 @@ from llm_gateway.tools.definition_check import PINS_UNAVAILABLE, DefinitionCheck
 from llm_gateway.tools.gateway import DEFAULT_LIMITS, ToolGateway
 from llm_gateway.tools.model import ToolLimits, ToolResult, ToolSpec, UpstreamUnavailableError
 from llm_gateway.tools.pinning import FirstSight, PinsUnavailableError, definition_of
-from tests.support.approvals import InMemoryApprovalStore
+from tests.support.approvals import FakeCaller, InMemoryApprovalStore
 from tests.support.in_memory_audit_store import InMemoryAuditStore
 from tests.support.in_memory_pin_store import InMemoryPinStore
 from tests.unit.test_tool_gateway import ACME, MOVE, OK, FakeUpstreams, FixedPolicy
@@ -224,7 +224,7 @@ async def approved_after(world: World, meanwhile: Callable[[], Any]) -> ToolResu
     results: list[ToolResult] = []
 
     async def call() -> None:
-        results.append(await world.gateway.call(ACME, "fs__move_file", MOVE))
+        results.append(await world.gateway.call(ACME, "fs__move_file", MOVE, FakeCaller()))
 
     with anyio.fail_after(2):
         async with anyio.create_task_group() as tasks:

@@ -19,7 +19,7 @@ MCP client ──POST /mcp (Streamable HTTP, Bearer gw_…)──► _BearerAuth
                          definition_sha256, definition_approved_by)
            not approved      → "tool.call.failed", error result "<tool> is waiting for review: …"
            DENY              → error result "Denied by policy: <ids>"
-           REQUIRE_APPROVAL  → the approval hold (12), then the definition is checked again
+           REQUIRE_APPROVAL  → the approval hold (12), then the definition, policy, key and client are checked again
            ALLOW             → HttpMcpUpstreams.call ─► upstream MCP server
                                  with a new signed token: this tenant, this server, 60 seconds
                                  AuditLog.record("tool.call.completed", is_error, result size + SHA-256,

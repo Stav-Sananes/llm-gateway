@@ -213,3 +213,41 @@ async def test_a_stale_key_revoked_meanwhile_is_rejected_and_marked(
         await Authenticator(store, cache).authenticate(issued.plaintext)
 
     assert await cache.tenant_for_key(issued.key_hash) is REVOKED
+
+
+async def test_a_key_is_confirmed_by_the_store_whatever_the_cache_says(
+    store: InMemoryTenantStore, cache: InMemoryKeyCache
+) -> None:
+    revoked, kept = await a_key_for(store, ACME), issue_key()
+    await store.add_key(StoredKey(ACME.id, kept.prefix, kept.key_hash))
+    authenticator = Authenticator(store, cache)
+    await authenticator.authenticate(revoked.plaintext)
+    await store.revoke_key(revoked.prefix)  # and the cache still has it, fresh
+
+    assert await authenticator.authenticate(revoked.plaintext) == ACME
+    assert not await authenticator.still_valid(revoked.key_hash, ACME)
+    assert await authenticator.still_valid(kept.key_hash, ACME)
+
+
+async def test_a_key_is_only_confirmed_for_its_own_tenant(
+    store: InMemoryTenantStore, cache: InMemoryKeyCache
+) -> None:
+    issued = await a_key_for(store, ACME)
+
+    other = Tenant(id=UUID(int=2), name="globex")
+
+    assert not await Authenticator(store, cache).still_valid(issued.key_hash, other)
+
+
+async def test_a_key_the_store_cannot_confirm_is_neither_valid_nor_invalid(
+    cache: InMemoryKeyCache,
+) -> None:
+    class DownStore(InMemoryTenantStore):
+        async def tenant_for_key(self, key_hash: str) -> Tenant | None:
+            raise TenantStoreUnavailableError("down")
+
+    issued = issue_key()
+    await cache.remember(issued.key_hash, ACME)
+
+    with pytest.raises(TenantStoreUnavailableError):
+        await Authenticator(DownStore(), cache).still_valid(issued.key_hash, ACME)

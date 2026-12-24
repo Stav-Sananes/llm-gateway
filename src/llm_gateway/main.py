@@ -22,7 +22,7 @@ from llm_gateway import telemetry
 from llm_gateway.approvals.hold import ApprovalHold, HoldSettings
 from llm_gateway.audit.log import AuditLog
 from llm_gateway.audit.switches import AuditedSwitches
-from llm_gateway.authz.cedar_engine import CedarPolicyEngine, load_policies
+from llm_gateway.authz.cedar_engine import CedarPolicyEngine, CedarPolicyFile, load_policies
 from llm_gateway.cache.semantic import CacheBreakers, CacheSettings, SemanticCache
 from llm_gateway.chat.ports import ChatProvider, ProviderSwitches
 from llm_gateway.chat.use_case import NO_SWITCH_RECORDING, ChatCompletions
@@ -311,6 +311,7 @@ def build_app(settings: Settings) -> FastAPI:
             held_call_s=MIN_HELD_CALL_S,
         ),
         hold=hold,
+        policy_now=CedarPolicyFile(settings.policy_file),
     )
     mcp_limiter = build_mcp_rate_limiter(settings, redis)
     mcp_server = build_mcp_server(tools, mcp_limiter, tool_admission)

@@ -17,9 +17,10 @@ on. A refused listing is a JSON-RPC error: an empty list would say there are no 
 """
 
 import math
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import anyio
@@ -33,11 +34,12 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from llm_gateway.approvals.hold import STAYS_WAITING, Waiter
 from llm_gateway.http.admission import Admission, AtCapacityError, LoopLag
-from llm_gateway.http.auth import tenant_for_header
+from llm_gateway.http.auth import bearer_key
 from llm_gateway.http.mcp_cancel import CancelNotices, ClientSessions, cancel_ref
 from llm_gateway.http.presenter import error_payload
 from llm_gateway.limits.ports import RateLimitedError, RateLimiter
 from llm_gateway.tenancy.auth import Authenticator, InvalidApiKeyError
+from llm_gateway.tenancy.keys import hash_key
 from llm_gateway.tenancy.model import Tenant
 from llm_gateway.tenancy.ports import TenantStoreUnavailableError
 from llm_gateway.tools.definition_check import PINS_UNAVAILABLE
@@ -93,7 +95,11 @@ def build_mcp_server(
         except AtCapacityError:
             return _to_mcp(ToolResult.error("The gateway is at capacity. Retry shortly."))
         try:
-            client = _Caller(_client.get(), cancel_ref(ctx.request.headers, ctx.request_id))
+            client = _Caller(
+                _client.get(),
+                cancel_ref(ctx.request.headers, ctx.request_id),
+                ctx.request.state.key_still_valid,
+            )
             result = await tools.call(tenant, params.name, params.arguments or {}, client)
         finally:
             ticket.release()
@@ -136,10 +142,11 @@ class ClientPresence:
 
 @dataclass(frozen=True)
 class _Caller:
-    """The client of one tools/call: it can hang up, or cancel by ref."""
+    """The client of one tools/call: it can hang up, cancel by ref, or lose its key."""
 
     connection: Waiter
     cancel_ref: str | None
+    key_still_valid: Callable[[], Awaitable[bool]]
 
     def has_left(self) -> bool:
         return self.connection.has_left()
@@ -199,9 +206,8 @@ class _BearerAuth:
             await self._app(scope, receive, send)
             return
         try:
-            tenant = await tenant_for_header(
-                self._authenticator, Headers(scope=scope).get("authorization")
-            )
+            key = bearer_key(Headers(scope=scope).get("authorization"))
+            tenant = await self._authenticator.authenticate(key)
         except InvalidApiKeyError:
             response = JSONResponse(
                 error_payload("Invalid API key.", "invalid_request_error", "invalid_api_key"),
@@ -217,7 +223,10 @@ class _BearerAuth:
             )
             await response(scope, receive, send)
             return
-        scope.setdefault("state", {})["tenant"] = tenant
+        state = scope.setdefault("state", {})
+        state["tenant"] = tenant
+        # For a call that is held. It keeps the key's hash, which can't be used as a key.
+        state["key_still_valid"] = partial(self._authenticator.still_valid, hash_key(key), tenant)
         await self._app(scope, receive, send)
 
 

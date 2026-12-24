@@ -3,7 +3,8 @@
     check name and size ─► decide (Cedar) ─► check the definition ─► audit "tool.call.decided"
         ─► denied, or the tool's definition is not approved → refusal
         ─► needs approval → held until a human decides ─► audit "tool.call.approval"
-              ├► approved → check the definition again → upstream ─► audit the outcome
+              ├► approved → check the definition, policy, key and client again → upstream
+              │                                                       ─► audit the outcome
               └► rejected / expired → refusal
         └► allowed → upstream ─► audit the outcome
 
@@ -25,7 +26,7 @@ from typing import Any
 
 import anyio
 
-from llm_gateway.approvals.hold import STAYS_WAITING, ApprovalHold, Waiter
+from llm_gateway.approvals.hold import ApprovalHold
 from llm_gateway.approvals.model import ApprovalStatus
 from llm_gateway.approvals.ports import ApprovalUnavailableError, TooManyPendingError
 from llm_gateway.audit.chain import UnauditableEventError
@@ -40,6 +41,7 @@ from llm_gateway.tools.definition_check import (
     Refusal,
     unavailable,
 )
+from llm_gateway.tools.held_check import NO_KEY, Caller, refusal_after_approval
 from llm_gateway.tools.model import (
     ArgumentsTooLargeError,
     OutcomeUnknownError,
@@ -70,10 +72,12 @@ class ToolGateway:
         audit: AuditLog,
         limits: ToolLimits = DEFAULT_LIMITS,
         hold: ApprovalHold | None = None,  # None: calls needing approval are refused
+        policy_now: PolicyEngine | None = None,  # judges approved calls again; None: `policy`
     ) -> None:
         self._upstreams = upstreams
         self._definitions = definitions
         self._policy = policy
+        self._policy_now = policy_now or policy
         self._audit = audit
         self._limits = limits
         self._hold = hold
@@ -87,7 +91,7 @@ class ToolGateway:
         tenant: Tenant,
         qualified_name: str,
         arguments: Mapping[str, Any],
-        client: Waiter = STAYS_WAITING,  # a held call stops waiting once its client has left
+        client: Caller = NO_KEY,  # a held call needs to know who waits for it, with which key
     ) -> ToolResult:
         try:
             return await self._governed_call(tenant, qualified_name, arguments, client)
@@ -96,7 +100,7 @@ class ToolGateway:
             return ToolResult.error(AUDIT_UNAVAILABLE)
 
     async def _governed_call(
-        self, tenant: Tenant, qualified_name: str, arguments: Mapping[str, Any], client: Waiter
+        self, tenant: Tenant, qualified_name: str, arguments: Mapping[str, Any], client: Caller
     ) -> ToolResult:
         deadline = anyio.current_time() + self._limits.answer_within_s
         try:
@@ -140,7 +144,7 @@ class ToolGateway:
         tenant: Tenant,
         call: ToolCall,
         reasons: Sequence[str],
-        client: Waiter,
+        client: Caller,
         deadline: float,
         checked: CheckedTool,
     ) -> ToolResult:
@@ -175,6 +179,11 @@ class ToolGateway:
             now = await self._definitions.check_again(tenant, call, checked, _left(deadline))
             if now.refusal is not None:
                 return await self._not_sent(tenant, call, now.refusal, now.evidence)
+            refusal = await refusal_after_approval(
+                self._policy_now, call, reasons, client, _left(deadline)
+            )
+            if refusal is not None:
+                return await self._not_sent(tenant, call, refusal)
             return await self._forward(tenant, call, deadline)
         if approval.status is ApprovalStatus.REJECTED:
             why = f": {approval.note}" if approval.note else ""

@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -34,12 +35,14 @@ from harness.fake_mcp import (
     troubled_fs,
 )
 from llm_gateway.audit.log import AuditLog, Verification
+from llm_gateway.authz.cedar_engine import load_policies
 from llm_gateway.cli import main as cli
 from llm_gateway.config import ANSWER_MARGIN_S, Settings
 from llm_gateway.main import build_app, build_engine
 from llm_gateway.storage.audit_store import PostgresAuditStore
 from llm_gateway.storage.tables import approvals as approvals_table
 from llm_gateway.storage.tenant_store import PostgresTenantStore
+from llm_gateway.tenancy.keys import hash_key
 from llm_gateway.tenancy.upstream_token import TOKEN_LIFETIME_S
 from llm_gateway.tools.pinning import FirstSight
 from tests.support.backing_services import new_api_key
@@ -217,6 +220,77 @@ def test_a_held_call_runs_once_an_admin_approves_it(
     assert verification.ok
     approval = next(p for p in payloads if p["action"] == "tool.call.approval")
     assert approval["details"]["decided_by"] == "dana"
+
+
+def revoke_in_the_store_only(services: Settings, api_key: str) -> None:
+    """As when Redis is down: the key cache still calls the key valid."""
+
+    async def run() -> None:
+        engine = build_engine(services)
+        try:
+            await PostgresTenantStore(engine).revoke_key(api_key.split("_", 2)[1])
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("revoked", ["its own key", "another key of its tenant"])
+def test_revoking_a_key_stops_the_calls_it_made_that_still_wait(
+    gateway: Gateway,
+    services: Settings,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    revoked: str,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    assert cli(["admin", "create-key", "acme"]) == 0
+    other_key = capsys.readouterr().out.strip()
+    thread, results = held_call(gateway)
+    approval_id = waiting_approval(capsys)
+
+    own = revoked == "its own key"
+    revoke_in_the_store_only(services, gateway.api_key if own else other_key)
+    approvals(capsys, "approve", approval_id, "--by", "dana", "--yes")
+    thread.join(timeout=CLIENT_TIMEOUT_S)
+
+    [result] = results
+    assert result.is_error is own
+    assert gateway.fs.calls == ([] if own else [("move_file", MOVE)])
+    payloads, verification = audit_trail(services)
+    assert verification.ok
+    assert [p["action"] for p in payloads] == [
+        "tool.call.decided",
+        "tool.call.approval",
+        "tool.call.failed" if own else "tool.call.completed",
+    ]
+    if own:
+        assert "API key of this call is no longer valid" in text(result)
+        assert payloads[-1]["details"]["error"] == "the API key is no longer valid"
+        assert mcp(gateway)[0]  # the cache was not asked: it still lets the key in
+    shown = caplog.text + json.dumps(payloads)
+    assert "tool.call.decided" in shown and "held for approval" in shown  # the right place
+    assert gateway.api_key not in shown and hash_key(gateway.api_key) not in shown
+
+
+def test_a_policy_tightened_on_disk_stops_a_call_that_still_waits(
+    services: Settings, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    policy = tmp_path / "policy.cedar"
+    policy.write_text(load_policies(None))
+    with running_gateway(services, policy_file=str(policy)) as gateway:
+        thread, results = held_call(gateway)
+        approval_id = waiting_approval(capsys)
+
+        policy.write_text(
+            load_policies(None) + '@id("incident-freeze") forbid (principal, action, resource);'
+        )
+        approvals(capsys, "approve", approval_id, "--by", "dana", "--yes")
+        thread.join(timeout=CLIENT_TIMEOUT_S)
+
+    [result] = results
+    assert text(result) == "Denied by policy: incident-freeze. The call was not sent."
+    assert gateway.fs.calls == []
 
 
 def test_a_rejected_call_tells_the_client_why_and_never_runs(

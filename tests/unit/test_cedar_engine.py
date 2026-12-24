@@ -1,11 +1,17 @@
 """The Cedar engine with the packaged default policies: what the demo servers may do."""
 
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 import pytest
 
-from llm_gateway.authz.cedar_engine import CedarPolicyEngine, PolicyFileError, load_policies
+from llm_gateway.authz.cedar_engine import (
+    CedarPolicyEngine,
+    CedarPolicyFile,
+    PolicyFileError,
+    load_policies,
+)
 from llm_gateway.policy.model import Decision, PolicyDecision, ToolCall
 
 ACME = UUID(int=1)
@@ -223,3 +229,35 @@ def test_policies_can_name_the_tenant() -> None:
 def test_unusable_policy_files_are_refused_at_load(policies: str) -> None:
     with pytest.raises(PolicyFileError):
         CedarPolicyEngine(policies)
+
+
+MOVE = a_call("fs", "move_file", source="/sandbox/a", destination="/sandbox/b")
+FREEZE = '@id("freeze") forbid (principal, action, resource);'
+
+
+def test_a_policy_file_decides_with_what_it_holds_at_that_moment(tmp_path: Path) -> None:
+    path = tmp_path / "policy.cedar"
+    path.write_text(load_policies(None))
+    policy = CedarPolicyFile(str(path))
+    assert policy.decide(MOVE).decision is Decision.REQUIRE_APPROVAL
+
+    path.write_text(load_policies(None) + FREEZE)
+
+    assert policy.decide(MOVE) == PolicyDecision(Decision.DENY, ("freeze",))
+
+
+@pytest.mark.parametrize("content", [None, b"", b"permit (", b"\xff\xfe"])
+def test_a_policy_file_that_cannot_be_used_denies_without_showing_why(
+    tmp_path: Path, content: bytes | None
+) -> None:
+    path = tmp_path / "policy.cedar"
+    if content is not None:
+        path.write_bytes(content)
+
+    decision = CedarPolicyFile(str(path)).decide(MOVE)
+
+    assert decision == PolicyDecision(Decision.DENY, ("the policies can't be read right now",))
+
+
+def test_without_a_file_the_packaged_policies_decide() -> None:
+    assert CedarPolicyFile(None).decide(MOVE).decision is Decision.REQUIRE_APPROVAL

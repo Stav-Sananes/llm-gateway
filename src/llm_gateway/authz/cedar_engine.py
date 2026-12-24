@@ -14,6 +14,7 @@ turns its Allow into REQUIRE_APPROVAL.
 """
 
 import json
+import logging
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,8 @@ import cedarpy
 
 from llm_gateway.policy.facts import UnsafeArgumentError, derive_facts
 from llm_gateway.policy.model import Decision, PolicyDecision, ToolCall
+
+logger = logging.getLogger(__name__)
 
 
 class PolicyFileError(ValueError):
@@ -77,6 +80,24 @@ class CedarPolicyEngine:
         if any(r in self._needs_approval for r in result.diagnostics.reasons):
             return PolicyDecision(Decision.REQUIRE_APPROVAL, reasons)
         return PolicyDecision(Decision.ALLOW, reasons)
+
+
+class CedarPolicyFile:
+    """The policies as they are deployed at the moment of each decision.
+
+    A gateway decides with the policies it started with. During a rollout the file can already
+    be newer, on a replica that still has calls waiting for approval."""
+
+    def __init__(self, path: str | None) -> None:
+        self._path = path
+
+    def decide(self, call: ToolCall) -> PolicyDecision:
+        try:
+            engine = CedarPolicyEngine(load_policies(self._path))
+        except (OSError, ValueError) as error:  # missing, not UTF-8, or not valid policies
+            logger.error("policies can't be read, so the call is denied: %s", error)
+            return PolicyDecision(Decision.DENY, ("the policies can't be read right now",))
+        return engine.decide(call)
 
 
 def _request(call: ToolCall) -> dict[str, Any]:
