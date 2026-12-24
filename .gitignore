@@ -9,3 +9,5 @@ __pycache__/
 # The attack lab: its keys, and your own attempts.
 labs/.state/
 labs/mine/
+# What `python -m harness.scorecard` writes.
+scorecard-results/

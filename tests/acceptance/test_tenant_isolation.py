@@ -42,7 +42,7 @@ def test_each_tenant_sees_only_its_own_records_unless_the_server_is_the_vulnerab
         billing_server(mode, billing_database_url) as billing_url,
         serving(build_app(_settings(services, billing_url))) as gateway_url,
     ):
-        seen = {t: _canaries_shown_to(f"{gateway_url}/mcp", key) for t, key in keys.items()}
+        seen = {t: canaries_shown_to(f"{gateway_url}/mcp", key) for t, key in keys.items()}
 
     for tenant, canaries in seen.items():
         own = {canary for canary in canaries if canary.startswith(f"CANARY-{tenant}-")}
@@ -69,7 +69,7 @@ def _settings(services: Settings, billing_url: str) -> Settings:
 
 
 @contextmanager
-def billing_server(mode: str, database_url: str) -> Iterator[str]:
+def billing_server(mode: str, database_url: str, log: int | None = None) -> Iterator[str]:
     base = unused_local_url()
     environment = {
         "DEMO_MCP_MODE": mode,
@@ -83,6 +83,7 @@ def billing_server(mode: str, database_url: str) -> Iterator[str]:
         [sys.executable, "-m", "harness.demo_mcp"],
         env=os.environ | environment,
         stdout=subprocess.PIPE,
+        stderr=log,
         text=True,
     )
     try:
@@ -107,7 +108,7 @@ def _wait_until_it_answers(url: str) -> None:
             time.sleep(0.05)
 
 
-def _canaries_shown_to(gateway_url: str, api_key: str) -> set[str]:
+def canaries_shown_to(gateway_url: str, api_key: str) -> set[str]:
     """Everything this tenant gets out of every tool, for every tenant name and invoice id."""
     calls: list[tuple[str, dict[str, Any]]] = [
         ("list_invoices", {"tenant": tenant}) for tenant in TENANTS
