@@ -10,8 +10,10 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-dev --no-install-project
 COPY harness ./harness
+# The gateway's own token check, and nothing else of it: see Dockerfile.dockerignore.
+COPY src ./src
 RUN useradd --create-home --uid 10001 fake
 USER fake
-ENV PATH=/app/.venv/bin:$PATH
+ENV PATH=/app/.venv/bin:$PATH PYTHONPATH=/app/src
 EXPOSE 8000
 CMD ["python", "-m", "harness.fake_llm"]

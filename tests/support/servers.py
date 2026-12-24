@@ -13,10 +13,10 @@ STARTUP_TIMEOUT_S = 5.0
 
 
 @contextmanager
-def serving(app: ASGIApp) -> Iterator[str]:
-    """Serve `app` on an ephemeral localhost port; yield its base URL."""
+def serving(app: ASGIApp, port: int = 0) -> Iterator[str]:
+    """Serve `app` on localhost, on an ephemeral port unless told which; yield its base URL."""
     sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
+    sock.bind(("127.0.0.1", port))
     port = sock.getsockname()[1]
     server = uvicorn.Server(uvicorn.Config(app, log_level="critical"))
     thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)

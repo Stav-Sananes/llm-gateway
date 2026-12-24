@@ -81,6 +81,17 @@ Keep `GATEWAY_MCP_TIMEOUT_S` under 60. One operation is several requests with th
 
 The MCP rate limit has its own bucket, apart from the chat limit (04), and like it falls back to a bucket per replica while Redis is down. It is checked before admission, the policy, the audit chain and the upstreams. A refused call is an `isError` result that says how many seconds to wait. A refused listing is a JSON-RPC error (`-32010`, with `data.retry_after_s`), because an empty list would mean "no tools".
 
+## What a server does with the token
+
+`harness/demo_mcp/` is the example: a billing server that two tenants share.
+
+- **It refuses every request without a valid token**: 401, always the same text. The reason goes to its own log. It runs the gateway's own verifier (`providers/upstream_jwt.py`), not a copy.
+- **The tenant comes only from the token.** An argument that names another tenant finds nothing, and another tenant's id gets the same answer as an id that does not exist.
+- **Two layers keep tenants apart.** Every query names the tenant. If one forgets to, Postgres row-level security still hides the other rows, because requests run as a role that neither owns the tables nor bypasses it. The tenant is set per transaction, so a pooled connection does not keep it. This layer catches a forgotten condition, not SQL injection: injected SQL could set another tenant.
+- **A tool call can't be replayed.** The token's id is stored in the same transaction as the call's work, in the database that all copies of the server share. Other requests may repeat a token, because one operation needs several.
+
+`DEMO_MCP_MODE=vulnerable` turns all of this off for the attack lab. Without it the server is secure, and any other value stops the start.
+
 ## Known gaps (on purpose)
 
 - **Rate-limited requests aren't audited or counted.** Auditing them would let a flood write to the tenant's chain, one locked Postgres transaction each. They are answered with HTTP 200, so the HTTP metrics don't show them either; a counter is the missing piece.
@@ -91,7 +102,7 @@ The MCP rate limit has its own bucket, apart from the chat limit (04), and like 
 - **The limit is per response, not per operation.** A server can end its side stream and be asked for it again until the deadline. That costs traffic, not memory.
 - **DNS-rebinding protection is off** in the SDK's transport (`security_settings=None`). Bearer auth already blocks a browser without the key; set allowed hosts in the deploy config (step 10).
 - **An upstream's JSON-RPC error reaches the client as a code only**, reported as "may have run". The SDK uses the same error type for errors it makes up itself (a bad status, a cut stream), so the two can't be told apart.
-- **A token can be used twice** until it expires, by anyone who can read the traffic, at the same server and for the same tenant. Use TLS outside one machine. A server can remember token ids, but only on the tool call, because one operation sends its token several times.
+- **A token can be used twice** until it expires, by anyone who can read the traffic, at the same server and for the same tenant. Use TLS outside one machine. A server can remember token ids, but only on the tool call, because one operation sends its token several times. The demo server does.
 - **A tool that returns its own request headers gives the client the token.** That client could then call the server directly for a minute, as its own tenant, past the policy and the audit chain. Don't put such a tool behind the gateway.
 - **Only tools**: resources, prompts and sampling from upstream servers aren't aggregated.
 - **Demo servers** (the SQL server in a read-only transaction, the filesystem server confined to `/sandbox`) and their Compose wiring come with the demo in step 10; tests use fake servers in `harness/fake_mcp.py`.

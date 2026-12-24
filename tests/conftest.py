@@ -1,10 +1,11 @@
 from collections.abc import Iterator
 
 import pytest
+from testcontainers.community.postgres import PostgresContainer
 
 from llm_gateway.config import Settings
 from tests.support.backing_services import reset
-from tests.support.postgres import migrated_postgres
+from tests.support.postgres import POSTGRES_IMAGE, migrated_postgres
 from tests.support.qdrant import running_qdrant
 from tests.support.redis import running_redis
 
@@ -19,6 +20,13 @@ def postgres_url() -> Iterator[str]:
     """One migrated Postgres container per test run, started only if a test asks for it."""
     with migrated_postgres() as url:
         yield url
+
+
+@pytest.fixture(scope="session")
+def billing_database_url() -> Iterator[str]:
+    """Its own container: the demo billing server shares nothing with the gateway's database."""
+    with PostgresContainer(POSTGRES_IMAGE, driver="asyncpg") as container:
+        yield container.get_connection_url()
 
 
 @pytest.fixture(scope="session")

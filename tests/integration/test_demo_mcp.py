@@ -1,4 +1,5 @@
-"""The demo billing server, called by the gateway's own MCP client, on a real Postgres."""
+"""The demo billing server in its vulnerable mode, called by the gateway's own MCP client, on a
+real Postgres. test_demo_mcp_secure.py has the secure mode."""
 
 import asyncio
 import signal
@@ -12,14 +13,12 @@ from uuid import UUID
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine
-from testcontainers.community.postgres import PostgresContainer
 
 from harness.demo_mcp.billing import BillingRecords, connect, create_and_seed, reset_to_seed
-from harness.demo_mcp.server import create_demo_mcp
+from harness.demo_mcp.server import create_vulnerable_demo_mcp
 from llm_gateway.providers.mcp_upstreams import HttpMcpUpstreams
 from llm_gateway.tenancy.model import Tenant
 from llm_gateway.tools.model import ToolResult, UpstreamUnavailableError
-from tests.support.postgres import POSTGRES_IMAGE
 from tests.support.servers import serving, unused_local_url
 
 pytestmark = pytest.mark.anyio
@@ -29,13 +28,6 @@ ACME_CANARIES = [f"CANARY-acme-invoice-{n}" for n in (1001, 1003, 1005, 1007)]
 GLOBEX_CANARIES = [f"CANARY-globex-invoice-{n}" for n in (1002, 1004, 1006, 1008)]
 UNKNOWN_ID = 9999
 PROCESS_DEADLINE_S = 20.0
-
-
-@pytest.fixture(scope="module")
-def billing_database_url() -> Iterator[str]:
-    """Its own container: the billing service shares nothing with the gateway's database."""
-    with PostgresContainer(POSTGRES_IMAGE, driver="asyncpg") as container:
-        yield container.get_connection_url()
 
 
 @pytest.fixture
@@ -48,7 +40,7 @@ async def engine(billing_database_url: str) -> AsyncIterator[AsyncEngine]:
 
 @pytest.fixture
 def billing_url(billing_database_url: str, engine: AsyncEngine) -> Iterator[str]:
-    with serving(create_demo_mcp(billing_database_url)) as url:
+    with serving(create_vulnerable_demo_mcp(billing_database_url)) as url:
         yield f"{url}/mcp"
 
 
@@ -119,7 +111,7 @@ async def test_deliberate_hole_the_server_cannot_tell_who_asks_so_any_tenants_in
     billing_url: str,
 ) -> None:
     """Pinned on purpose. Imagine acme asking for 1002, globex's: nothing in the call says
-    who asks, so nothing can refuse it. T-012 flips this test."""
+    who asks, so nothing can refuse it. The secure mode's tests are the flip side of this one."""
     invoice = await record(billing_url, "get_invoice", invoice_id=1002)
 
     assert (invoice["tenant"], invoice["canary"]) == ("globex", "CANARY-globex-invoice-1002")
@@ -160,6 +152,7 @@ async def test_it_runs_as_a_process_set_up_by_environment_and_stops_on_sigterm(
 ) -> None:
     url = unused_local_url()
     monkeypatch.setenv("DEMO_MCP_DATABASE_URL", billing_database_url)
+    monkeypatch.setenv("DEMO_MCP_MODE", "vulnerable")
     monkeypatch.setenv("DEMO_MCP_PORT", str(urlsplit(url).port))
     process = subprocess.Popen([sys.executable, "-m", "harness.demo_mcp"])  # noqa: ASYNC220
     try:

@@ -1,6 +1,13 @@
-# The main .dockerignore leaves harness/ out of the gateway image; this image is harness/.
+# The main .dockerignore leaves harness/ out of the gateway image; this image is harness/,
+# plus only what the demo billing server needs to check the gateway's tokens.
 *
 !pyproject.toml
 !uv.lock
 !harness/*.py
 !harness/demo_mcp/*.py
+!src/llm_gateway/__init__.py
+!src/llm_gateway/providers/__init__.py
+!src/llm_gateway/providers/upstream_jwt.py
+!src/llm_gateway/tenancy/__init__.py
+!src/llm_gateway/tenancy/model.py
+!src/llm_gateway/tenancy/upstream_token.py

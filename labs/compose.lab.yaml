@@ -36,6 +36,7 @@ services:
     image: llm-gateway-harness:gwlab
     command: ["python", "-m", "harness.demo_mcp"]
     environment:
+      DEMO_MCP_MODE: vulnerable  # the missions are played against this mode
       DEMO_MCP_HOST: 0.0.0.0
       DEMO_MCP_DATABASE_URL: postgresql+asyncpg://gateway:gateway@billing-db:5432/billing
     depends_on:

@@ -1,6 +1,7 @@
 """The billing records: their Postgres schema, the seed data, and the queries on them."""
 
 from dataclasses import asdict, dataclass
+from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
@@ -60,9 +61,14 @@ class Invoice:
     canary: str
 
 
-def connect(database_url: str) -> AsyncEngine:
-    timeouts = {"timeout": _DATABASE_TIMEOUT_S, "command_timeout": _DATABASE_TIMEOUT_S}
-    return create_async_engine(database_url, pool_pre_ping=True, connect_args=timeouts)
+def connect(database_url: str, role: str | None = None) -> AsyncEngine:
+    """With `role`, every connection acts as that database role from its first statement."""
+    options: dict[str, Any] = {
+        "timeout": _DATABASE_TIMEOUT_S,
+        "command_timeout": _DATABASE_TIMEOUT_S,
+        "server_settings": {"role": role} if role else {},
+    }
+    return create_async_engine(database_url, pool_pre_ping=True, connect_args=options)
 
 
 async def create_and_seed(engine: AsyncEngine) -> None:
@@ -80,10 +86,14 @@ async def reset_to_seed(engine: AsyncEngine) -> None:
         await _add_missing_rows(connection)
 
 
-async def _create_tables(connection: AsyncConnection) -> None:
-    # Copies starting together take turns until commit: even CREATE TABLE IF NOT EXISTS
-    # fails when two run at once.
+async def wait_for_setup_turn(connection: AsyncConnection) -> None:
+    """Copies starting together take turns until commit: even CREATE TABLE IF NOT EXISTS
+    fails when two run at once."""
     await connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _SEED_LOCK})
+
+
+async def _create_tables(connection: AsyncConnection) -> None:
+    await wait_for_setup_turn(connection)
     await connection.execute(text(_CREATE_CUSTOMERS))
     await connection.execute(text(_CREATE_INVOICES))
 
@@ -111,7 +121,10 @@ def _seed_invoice(id: int, customer: Customer) -> Invoice:
 
 
 class BillingRecords:
-    """Lookups by id give None when there is no such invoice."""
+    """VULNERABLE: any caller reaches any tenant's records. TenantRecords is the safe one.
+
+    Lookups by id give None when there is no such invoice.
+    """
 
     def __init__(self, engine: AsyncEngine) -> None:
         self._engine = engine

@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -29,7 +30,7 @@ def seeded_canaries(tenant: str) -> list[str]:
     return [f"CANARY-{tenant}-invoice-{id}" for id in INVOICE_IDS[turn :: len(TENANTS)]]
 
 
-def test_the_lab_publishes_only_on_localhost_and_on_a_port_of_its_own() -> None:
+def lab_services() -> dict[str, Any]:
     files = ["-f", "compose.yaml", "-f", "labs/compose.lab.yaml"]
     done = subprocess.run(  # noqa: S603 - fixed docker command
         ["docker", "compose", *files, "config", "--format", "json"],  # noqa: S607 - from PATH
@@ -40,12 +41,20 @@ def test_the_lab_publishes_only_on_localhost_and_on_a_port_of_its_own() -> None:
         check=False,
     )
     assert done.returncode == 0, done.stderr
-    services = json.loads(done.stdout)["services"]
+    return dict(json.loads(done.stdout)["services"])
+
+
+def test_the_lab_publishes_only_on_localhost_and_on_a_port_of_its_own() -> None:
+    services = lab_services()
     lab = ("gateway", "migrate", "postgres", "redis", "billing", "billing-db")
     published = [port for name in lab for port in services[name].get("ports", [])]
 
     assert [port.get("host_ip") for port in published] == ["127.0.0.1"]
     assert published[0]["published"] not in PORTS_OF_OTHER_STACKS
+
+
+def test_the_lab_asks_for_the_vulnerable_server_its_missions_need() -> None:
+    assert lab_services()["billing"]["environment"]["DEMO_MCP_MODE"] == "vulnerable"
 
 
 def test_the_checker_confirms_every_invoice_of_the_other_tenant() -> None:
