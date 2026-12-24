@@ -7,7 +7,7 @@ writes delete them.
 """
 
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from uuid import NAMESPACE_URL, uuid5
 
 import anyio
@@ -19,6 +19,15 @@ from llm_gateway.cache.model import CachedAnswer, CacheKey
 from llm_gateway.cache.ports import AnswerStoreUnavailableError, Neighbour
 
 COLLECTION = "gw_semantic_cache"
+_INDEXES = {
+    "tenant_id": models.PayloadSchemaType.KEYWORD,
+    "context_hash": models.PayloadSchemaType.KEYWORD,
+    "expires_at": models.PayloadSchemaType.FLOAT,
+}
+# Activation takes milliseconds (40 at most when measured). The bound leaves a lookup, which
+# may take 1 s in all, time to go on, and keeps a Qdrant that is broken for good cheap.
+_ACTIVATION_TIMEOUT_S = 0.3
+_ACTIVATION_POLL_S = 0.01
 _UNAVAILABLE = (UnexpectedResponse, ResponseHandlingException, httpx.HTTPError, OSError, ValueError)
 
 
@@ -98,25 +107,44 @@ class QdrantAnswerStore:
         )
 
     async def _ensure_collection(self) -> None:
-        """Created on first use, not at startup: the gateway must start without Qdrant."""
+        """Created on first use, not at startup: the gateway must start without Qdrant.
+
+        Only what is missing is created. A slow Qdrant can take longer than one lookup may
+        wait, but it finishes a request whose caller gave up, so the next lookup carries on
+        from there instead of starting over and running out of time again.
+        """
         if self._ready:
             return
         async with self._ensuring:
             if self._ready:
                 return
-            if await self._client.collection_exists(COLLECTION):
-                await self._check_dimensions()
-            else:
-                await self._create_collection()
-            for field, schema in (
-                ("tenant_id", models.PayloadSchemaType.KEYWORD),
-                ("context_hash", models.PayloadSchemaType.KEYWORD),
-                ("expires_at", models.PayloadSchemaType.FLOAT),
-            ):
-                await self._client.create_payload_index(COLLECTION, field, field_schema=schema)
+            existing = await self._existing_collection()
+            if existing is None and not await self._create_collection():
+                existing = await self._existing_collection()
+            if existing is not None:
+                self._check_dimensions(existing)
+            await self._create_missing_indexes(existing.payload_schema if existing else {})
             self._ready = True
 
-    async def _create_collection(self) -> None:
+    async def _existing_collection(self) -> models.CollectionInfo | None:
+        """The collection once it can be read, or None if there is none.
+
+        Qdrant lists a new collection just before it activates its shard, and answers 500
+        to a read in between: a replica that lost the race to create it can land there.
+        """
+        give_up_at = anyio.current_time() + _ACTIVATION_TIMEOUT_S
+        while True:
+            try:
+                return await self._client.get_collection(COLLECTION)
+            except UnexpectedResponse as error:
+                if error.status_code == 404:
+                    return None
+                if error.status_code != 500 or anyio.current_time() >= give_up_at:
+                    raise
+            await anyio.sleep(_ACTIVATION_POLL_S)
+
+    async def _create_collection(self) -> bool:
+        """False if another replica created it first."""
         try:
             await self._client.create_collection(
                 COLLECTION,
@@ -125,13 +153,21 @@ class QdrantAnswerStore:
                 ),
             )
         except UnexpectedResponse as error:
-            if error.status_code != 409:  # another replica created it first: fine
+            if error.status_code != 409:
                 raise
-            await self._check_dimensions()
+            return False
+        return True
 
-    async def _check_dimensions(self) -> None:
+    async def _create_missing_indexes(
+        self, existing: Mapping[str, models.PayloadIndexInfo]
+    ) -> None:
+        for field, schema in _INDEXES.items():
+            if field not in existing or existing[field].data_type != schema:
+                await self._client.create_payload_index(COLLECTION, field, field_schema=schema)
+
+    def _check_dimensions(self, collection: models.CollectionInfo) -> None:
         # A collection left by another embedding model would fail every search.
-        size = _vector_size(await self._client.get_collection(COLLECTION))
+        size = _vector_size(collection)
         if size != self._dimensions:
             raise AnswerStoreUnavailableError(
                 f"{COLLECTION} holds {size}-dimension vectors; the embedder makes "

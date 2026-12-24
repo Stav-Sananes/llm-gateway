@@ -9,6 +9,7 @@ import anyio
 import httpx
 import pytest
 from qdrant_client import AsyncQdrantClient, models
+from qdrant_client.http.exceptions import UnexpectedResponse
 
 from harness.fake_llm import FakeLlmScript, bag_of_words, create_fake_llm
 from llm_gateway.cache.model import CachedAnswer, CacheKey
@@ -207,17 +208,63 @@ async def test_another_replica_creating_the_collection_first_is_fine(
             tasks.start_soon(store.nearest, KEY, vector(KEY.question), 0.95, NOW, 3)
 
 
-class LateToCreate:
-    """A client that, like a replica racing another, saw no collection that now exists."""
+class QdrantStandIn:
+    """The real client, except for what a subclass overrides."""
 
     def __init__(self, client: AsyncQdrantClient) -> None:
         self._client = client
 
-    async def collection_exists(self, name: str) -> bool:
-        return False
-
     def __getattr__(self, name: str) -> Any:
         return getattr(self._client, name)
+
+
+def seen_through(stand_in: QdrantStandIn) -> QdrantAnswerStore:
+    return QdrantAnswerStore(cast(AsyncQdrantClient, stand_in), DIMS)
+
+
+def qdrant_error(status: int, message: str) -> UnexpectedResponse:
+    return UnexpectedResponse(status, message, message.encode(), httpx.Headers())
+
+
+class LateToCreate(QdrantStandIn):
+    """Like a replica racing another: it saw no collection, and now one exists."""
+
+    def __init__(self, client: AsyncQdrantClient) -> None:
+        super().__init__(client)
+        self._looked = False
+
+    async def get_collection(self, name: str) -> models.CollectionInfo:
+        if not self._looked:
+            self._looked = True
+            raise qdrant_error(404, "Not Found")
+        return await self._client.get_collection(name)
+
+
+class StillActivating(QdrantStandIn):
+    """Qdrant 1.20.0 lists a new collection before its shard can be read."""
+
+    def __init__(self, client: AsyncQdrantClient, unreadable_for: float) -> None:
+        super().__init__(client)
+        self._readable_at = time.monotonic() + unreadable_for
+
+    async def get_collection(self, name: str) -> models.CollectionInfo:
+        if time.monotonic() < self._readable_at:
+            raise qdrant_error(500, "Service internal error: 0 of 0 read operations failed")
+        return await self._client.get_collection(name)
+
+
+class SlowToAnswer(QdrantStandIn):
+    """Every request reaches Qdrant at once; its answer comes back late."""
+
+    def __getattr__(self, name: str) -> Any:
+        method = super().__getattr__(name)
+
+        async def answered_late(*args: Any, **kwargs: Any) -> Any:
+            answer = await method(*args, **kwargs)
+            await anyio.sleep(0.15)
+            return answer
+
+        return answered_late
 
 
 @pytest.mark.parametrize(("existing_dims", "fine"), [(DIMS, True), (8, False)])
@@ -228,13 +275,53 @@ async def test_losing_the_race_to_create_the_collection_checks_the_winners_size(
         COLLECTION,
         vectors_config=models.VectorParams(size=existing_dims, distance=models.Distance.COSINE),
     )
-    store = QdrantAnswerStore(cast(AsyncQdrantClient, LateToCreate(qdrant)), DIMS)
+    store = seen_through(LateToCreate(qdrant))
 
     if fine:
         assert await store.nearest(KEY, vector(KEY.question), 0.95, NOW, limit=3) == []
     else:
         with pytest.raises(AnswerStoreUnavailableError, match="8-dimension"):
             await store.nearest(KEY, vector(KEY.question), 0.95, NOW, limit=3)
+
+
+async def test_a_collection_another_replica_is_still_activating_is_waited_for(
+    qdrant: AsyncQdrantClient,
+) -> None:
+    await stored(qdrant, KEY)
+
+    store = seen_through(StillActivating(qdrant, unreadable_for=0.1))
+
+    assert await nearest(store, KEY) is not None  # an error is raised, not retried here
+
+
+async def test_a_collection_that_stays_unreadable_is_given_up_on_well_within_a_lookup(
+    qdrant: AsyncQdrantClient,
+) -> None:
+    await stored(qdrant, KEY)
+    store = seen_through(StillActivating(qdrant, unreadable_for=60))
+
+    started = time.monotonic()
+    with pytest.raises(AnswerStoreUnavailableError):
+        await store.nearest(KEY, vector(KEY.question), 0.95, NOW, limit=3)
+
+    assert time.monotonic() - started < 0.8  # a lookup may take 1 s, embedding included
+
+
+async def test_setup_cut_off_by_each_lookups_deadline_is_still_finished(
+    qdrant: AsyncQdrantClient,
+) -> None:
+    # No single lookup has time for the whole setup, but each has time for a search.
+    store = seen_through(SlowToAnswer(qdrant))
+    found = None
+
+    for _ in range(8):
+        with anyio.move_on_after(0.45):
+            found = await store.nearest(KEY, vector(KEY.question), 0.95, NOW, limit=3)
+            break
+
+    assert found == [], "no lookup ever got as far as searching"
+    indexed = (await qdrant.get_collection(COLLECTION)).payload_schema
+    assert set(indexed) == {"tenant_id", "context_hash", "expires_at"}
 
 
 async def test_a_collection_lost_with_its_qdrant_is_created_again(
