@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from typing import Any
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -13,10 +14,11 @@ from qdrant_client import AsyncQdrantClient
 from redis.asyncio import Redis
 
 from harness.fake_llm import FakeLlmLog, FakeLlmScript, create_fake_llm
+from llm_gateway.cache.model import CacheKey
 from llm_gateway.cache.semantic import WARM_UP_TEXT
 from llm_gateway.config import Settings
 from llm_gateway.main import build_app
-from llm_gateway.storage.qdrant_cache import COLLECTION
+from llm_gateway.storage.qdrant_cache import COLLECTION, QdrantAnswerStore
 from llm_gateway.storage.usage_stream import STREAM, decode
 from tests.support.backing_services import new_api_key
 from tests.support.servers import serving, unused_local_url
@@ -36,15 +38,19 @@ def questions_embedded(log: FakeLlmLog) -> list[str]:
 
 @pytest.fixture
 def cached_settings(services: Settings, qdrant_url: str) -> Settings:
-    async def empty() -> None:
-        client = AsyncQdrantClient(url=qdrant_url, check_compatibility=False)
+    async def start_empty() -> None:
+        client = AsyncQdrantClient(url=qdrant_url, check_compatibility=False, timeout=30)
         try:
             if await client.collection_exists(COLLECTION):
                 await client.delete_collection(COLLECTION)
+            # Any lookup creates the collection. A gateway's own first lookup has 1 s for that,
+            # which a busy machine can miss, and then the answer is never cached.
+            key = CacheKey(tenant_id=uuid4(), context_hash="", question="")
+            await QdrantAnswerStore(client, dimensions=64).nearest(key, [1.0] * 64, 1.0, 0.0, 1)
         finally:
             await client.close()
 
-    asyncio.run(empty())
+    asyncio.run(start_empty())
     return services.model_copy(
         update={"cache_enabled": True, "qdrant_url": qdrant_url, "cache_embedding_dims": 64}
     )
