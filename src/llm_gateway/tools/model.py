@@ -6,6 +6,8 @@ from typing import Any
 
 # Clients see every upstream tool as `<server>__<tool>`.
 SEPARATOR = "__"
+# The rest of a longer list is ignored: an upstream must not choose how much work it makes.
+MAX_TOOLS_PER_SERVER = 256
 
 
 @dataclass(frozen=True)
@@ -14,6 +16,7 @@ class ToolSpec:
     name: str
     description: str | None
     input_schema: Mapping[str, Any]
+    annotations: Mapping[str, Any] | None = None  # the server's own hints, not passed on
 
     @property
     def qualified_name(self) -> str:
@@ -59,6 +62,8 @@ class ToolLimits:
     # The client is answered this soon after it asked, whatever its call is doing: it stops
     # listening a little later (60 s in the TypeScript MCP SDK).
     answer_within_s: float = 55.0
+    # Of that, what a held call keeps for itself: it is approved before then, or not at all.
+    held_call_s: float = 5.0
 
 
 def is_valid_server_name(name: str) -> bool:

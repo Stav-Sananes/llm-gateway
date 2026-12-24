@@ -13,9 +13,13 @@ MCP client ──POST /mcp (Streamable HTTP, Bearer gw_…)──► _BearerAuth
          split "sql__query" → server "sql", tool "query"        (not server__tool, or arguments
                                                                   over 64 KiB → "tool.call.rejected")
          CedarPolicyEngine.decide(ToolCall), in a worker thread  ALLOW / DENY / REQUIRE_APPROVAL
-         AuditLog.record("tool.call.decided", tool, arguments, decision, reasons)   ← before the call
+         DefinitionCheck.check: fetch the tool's definition from its server now, and compare it with
+                                the approved one (not for a DENY)
+         AuditLog.record("tool.call.decided", tool, arguments, decision, reasons,   ← before the call
+                         definition_sha256, definition_approved_by)
+           not approved      → "tool.call.failed", error result "<tool> is waiting for review: …"
            DENY              → error result "Denied by policy: <ids>"
-           REQUIRE_APPROVAL  → error result (the approval hold is step 9)
+           REQUIRE_APPROVAL  → the approval hold (12), then the definition is checked again
            ALLOW             → HttpMcpUpstreams.call ─► upstream MCP server
                                  with a new signed token: this tenant, this server, 60 seconds
                                  AuditLog.record("tool.call.completed", is_error, result size + SHA-256,
@@ -52,9 +56,56 @@ MCP client ──POST /mcp (Streamable HTTP, Bearer gw_…)──► _BearerAuth
 | **One token per operation, made when the operation starts**, for one server (`aud` is its URL exactly as in `GATEWAY_MCP_SERVERS`). `tools/list` carries one too. | An approval can take 50 s, so a token made before it could expire while waiting. A server that gets a token can't use it at another server. A server that demands a token demands it for listing too. | One token per tenant, reused: it lives longer, and works in more places. |
 | **Refuse every redirect from an upstream** (cause: `RedirectRefusedError`). | The token and the arguments are meant for the configured URL only. A redirect usually means that the URL in `GATEWAY_MCP_SERVERS` is not the final one, for example a missing slash: fix it there, since the token's `aud` must match it anyway. | The SDK's own rule, which follows a redirect on the same scheme, host and port: safe today, but it can change with an update, and our delivery tracking doesn't cover the second request. |
 
+## Approved tool definitions
+
+A server can reword a tool after it was reviewed, and the description goes straight to the model. So a tool is listed and run only while its definition (name, description, input schema, annotations) is exactly the one a person approved. Approvals are kept in Postgres, one per server and tool, for all tenants (`tools/pinning.py`, `tools/definition_check.py`).
+
+```
+llm-gateway tools list                        what waits: new and changed tools, with the hash
+llm-gateway tools diff fs__move_file          the approved definition against the one that waits
+llm-gateway tools approve fs__move_file HASH  approves exactly the definition with that hash
+```
+
+A tool shows up in `tools list` once a client has listed or called it. If the server changes it again while you read, the hash no longer matches and nothing is approved. Text from the server is printed as JSON with escapes, so it can't forge a line on your terminal.
+
+### New tools: `hold` or `trust`
+
+`GATEWAY_TOOL_FIRST_SIGHT` decides about a tool that was never seen before. A changed tool waits in both modes.
+
+| | What you get | What it costs at rollout |
+|---|---|---|
+| `hold` (default) | A person reads every definition before a model does. | Until someone approves them, clients see **no tools at all**, and later each new tool is missing until it is approved. That includes the first start after upgrading to this release. |
+| `trust` | Nothing to do: tools work at once, and only changes wait. | A tool that is hostile from the first day is accepted, and so is a hostile tool added later under a new name. |
+
+To move an existing setup without a gap: start with `trust`, have a client list the tools, read the definitions yourself, then switch to `hold`. Definitions accepted under `trust` stay approved, marked `first-sight` in place of a person's name. The other way round, `trust` does not release a tool that is already waiting.
+
+### When the check happens
+
+The definition is fetched after the policy decision, and only the audit record comes between it and the call. A call that waited for approval is checked again after the wait, and must still have **the same** definition as before it: a newer one doesn't do, even if someone approved it meanwhile, because the person approved this call for the tool as it was.
+
+| Situation | What happens |
+|---|---|
+| The definition is new, changed, can't be fingerprinted, or two tools share the name | That tool is held, the others go on. The client hears that it waits for review, never the server's text. |
+| The server can't list its tools, or no longer offers this one | "… is unavailable. The call was not sent." |
+| Postgres can't be read | No definition counts as approved: listing is a JSON-RPC error (`-32011`), calls are refused. |
+
+**What this stops:** a reworded description, schema or annotation reaching the model, and a call running on a tool that says it is something else than what was approved.
+
+**What it can't stop:**
+- **A server that changes what a tool does and keeps its definition.** The definition is only what the server says about itself. The policy, the approval hold and the server's own access rules have to deal with that.
+- **A change between the check and the call.** They are two requests, and MCP has no way to say "run this only if the definition is still X". The gap is short, but the server picks its moment. A server that wants to cheat doesn't need the gap, though: it can simply use the point above.
+- **A server that answers the gateway's check honestly and lies elsewhere**, for example in a tool's result.
+
+### On the audit chain
+
+Every `tool.call.decided` has `definition_sha256` and `definition_approved_by`. For a denied call this is the approved definition on file, because the server isn't asked. `tool.call.approval` has the hash of the definition the call was approved for. If a check stops the call, `tool.call.failed` gives the cause.
+
+Approving a definition writes `tool.definition.approving` before and `tool.definition.approved` after, with the hash and who did it. It holds for every tenant, so it goes on a chain of its own, owned by a tenant named `_operators` that is created with the first approval: `llm-gateway audit verify _operators`. An `approving` with no `approved` after it means that the approval was refused or interrupted.
+
 ## Configuration
 
 ```bash
+GATEWAY_TOOL_FIRST_SIGHT=hold         # or trust: see "Approved tool definitions"
 GATEWAY_MCP_SERVERS='{"sql": "http://sql-mcp:8000/mcp", "fs": "http://fs-mcp:8000/mcp"}'
 GATEWAY_MCP_TIMEOUT_S=30
 GATEWAY_MCP_CLIENT_TIMEOUT_S=60       # how long clients wait; every call is answered 5 s before
@@ -97,7 +148,13 @@ The MCP rate limit has its own bucket, apart from the chat limit (04), and like 
 
 - **Rate-limited requests aren't audited or counted.** Auditing them would let a flood write to the tenant's chain, one locked Postgres transaction each. They are answered with HTTP 200, so the HTTP metrics don't show them either; a counter is the missing piece.
 - **No budget on `/mcp`**: the limit counts requests, so a listing (one session per upstream) costs the same as a call. Other methods (`ping`, `initialize`) aren't limited, as they reach no upstream.
-- **The tool list is fetched per request** (one session per server); a cache with a short TTL would cut that.
+- **The tool list is fetched per request** (one session per server); a cache with a short TTL would cut that for listing. Not for the check before a call, which needs the current definition.
+- **Each allowed call costs one more session with its server**, and a held call two. A slow server makes the call slower by as much. Checks and call together still end within the client's time (12): a check that runs out of it means that the call isn't sent. A slow first check shortens the wait for approval, not the 5 s kept for the call.
+- **One pin per tool, for all tenants.** A server that describes the same tool differently to different tenants keeps one of them waiting.
+- **The title, output schema, icons and `_meta` of a tool aren't checked.** They are not passed on to clients either. If one ever is, it must join the fingerprint.
+- **At most 256 tools per server are used, and 1,000 pins per server kept.** Pins are never pruned: after 1,000 different names, a server's new tools wait forever, with a warning in the log. Delete old rows from `tool_pins` by hand.
+- **Nobody is told that a tool waits**, except by one warning in the log per change.
+- **A tool that can't be approved at all** (an unreadable or repeated name, over 256 KB, not plain JSON) is not in `tools list`. Only the log says why it is held.
 - **`tools/list` shows every tool**, including ones the tenant's policy would always deny; filtering needs policies that can be evaluated without arguments.
 - **Parsed JSON takes more memory than its bytes.** The limit on a response counts bytes, and 2 MiB of the worst JSON (half a million empty lists) grew the process by about 190 MB for one call, against 20 MB for a small answer. The memory is bounded per call, but many such calls at once add up.
 - **The limit is per response, not per operation.** A server can end its side stream and be asked for it again until the deadline. That costs traffic, not memory.

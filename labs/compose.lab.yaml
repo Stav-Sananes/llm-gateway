@@ -14,6 +14,7 @@ services:
       GATEWAY_TRACING_ENABLED: "false"
       GATEWAY_MCP_SERVERS: '{"billing": "http://billing:8000/mcp"}'
       GATEWAY_POLICY_FILE: /etc/gateway/policy.cedar
+      GATEWAY_TOOL_FIRST_SIGHT: trust  # the lab starts empty, with nobody to review its tools
     volumes: ["./labs/policy.cedar:/etc/gateway/policy.cedar:ro"]
     healthcheck: {interval: 1s, retries: 60}
     depends_on: !override

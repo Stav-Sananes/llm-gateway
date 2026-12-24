@@ -15,6 +15,7 @@ decide at the same moment, exactly one wins and both sides see the same outcome.
 """
 
 import logging
+import math
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -80,19 +81,20 @@ class ApprovalHold:
         self._settings = settings
         self._clock = clock
 
-    @property
-    def timeout_s(self) -> float:
-        return self._settings.timeout_s
-
     async def wait(
-        self, call: ToolCall, reasons: Sequence[str], waiter: Waiter = STAYS_WAITING
+        self,
+        call: ToolCall,
+        reasons: Sequence[str],
+        waiter: Waiter = STAYS_WAITING,
+        within_s: float = math.inf,
     ) -> Approval:
-        """Park the call and wait. Returns it approved, rejected, expired, or abandoned
-        (its client left).
+        """Park the call and wait, for the configured time or `within_s` if that is shorter.
+        Returns it approved, rejected, expired, or abandoned (its client left).
 
         Raises TooManyPendingError, or ApprovalUnavailableError when the store can't park
         or close it: either way the call must not run."""
-        approval = self._new(call, reasons, waiter.cancel_ref)
+        timeout_s = max(0.0, min(self._settings.timeout_s, within_s))
+        approval = self._new(call, reasons, waiter.cancel_ref, timeout_s)
         try:
             await self._store.hold(approval, self._settings.max_pending_per_tenant, self._clock())
         except anyio.get_cancelled_exc_class():
@@ -100,7 +102,7 @@ class ApprovalHold:
             raise
         logger.info("tool call %s held for approval %s", call.qualified_name, approval.id)
         try:
-            with anyio.move_on_after(self._settings.timeout_s):
+            with anyio.move_on_after(timeout_s):
                 while True:
                     await anyio.sleep(self._settings.poll_s)
                     if waiter.has_left():
@@ -129,7 +131,9 @@ class ApprovalHold:
             raise ApprovalUnavailableError(f"approval {approval.id} disappeared")
         return None if current.status is ApprovalStatus.PENDING else current
 
-    def _new(self, call: ToolCall, reasons: Sequence[str], cancel_ref: str | None) -> Approval:
+    def _new(
+        self, call: ToolCall, reasons: Sequence[str], cancel_ref: str | None, timeout_s: float
+    ) -> Approval:
         now = self._clock()
         return Approval(
             id=uuid.uuid4(),
@@ -140,7 +144,7 @@ class ApprovalHold:
             reasons=tuple(reasons),
             status=ApprovalStatus.PENDING,
             requested_at=now,
-            expires_at=now + timedelta(seconds=self._settings.timeout_s),
+            expires_at=now + timedelta(seconds=timeout_s),
             cancel_ref=cancel_ref,
         )
 

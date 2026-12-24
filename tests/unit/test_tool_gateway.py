@@ -14,6 +14,7 @@ from llm_gateway.audit.ports import AuditUnavailableError
 from llm_gateway.audit.redaction import REDACTED
 from llm_gateway.policy.model import Decision, PolicyDecision, ToolCall
 from llm_gateway.tenancy.model import Tenant
+from llm_gateway.tools.definition_check import DefinitionCheck
 from llm_gateway.tools.gateway import (
     APPROVALS_UNAVAILABLE,
     AUDIT_UNAVAILABLE,
@@ -28,13 +29,18 @@ from llm_gateway.tools.model import (
     UnknownToolError,
     UpstreamUnavailableError,
 )
+from llm_gateway.tools.pinning import FirstSight, PinStore, definition_of
 from tests.support.approvals import InMemoryApprovalStore
 from tests.support.in_memory_audit_store import InMemoryAuditStore
+from tests.support.in_memory_pin_store import InMemoryPinStore
 
 pytestmark = pytest.mark.anyio
 
 ACME = Tenant(UUID(int=1), "acme")
 OK = ToolResult(content=({"type": "text", "text": "done"},))
+QUERY = ToolSpec("sql", "query", "Run SQL", {"type": "object"})
+WRITE_FILE = ToolSpec("fs", "write_file", "Write a file.", {"type": "object"})
+MOVE_FILE = ToolSpec("fs", "move_file", "Move a file.", {"type": "object"})
 
 
 class FakeUpstreams:
@@ -47,15 +53,30 @@ class FakeUpstreams:
         failure: Exception | None = None,
         servers: tuple[str, ...] = ("sql", "fs"),
     ) -> None:
+        self.tools = [QUERY, WRITE_FILE, MOVE_FILE]  # what the servers offer now
+        self.unlistable: Exception | None = None
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
         self.tenants: list[Tenant] = []  # who each call was made for
         self.within_s: list[float] = []
+        self.listed_within_s: list[float] = []
+        self.listing_takes_s = 0.0
         self._result = result
         self._failure = failure
         self._servers = servers
 
     async def list_tools(self, tenant: Tenant) -> Sequence[ToolSpec]:
-        return [ToolSpec("sql", "query", "Run SQL", {"type": "object"})]
+        return self.tools
+
+    async def tools_of(
+        self, tenant: Tenant, server: str, within_s: float = math.inf
+    ) -> Sequence[ToolSpec]:
+        self.listed_within_s.append(within_s)
+        await anyio.sleep(self.listing_takes_s)
+        if server not in self._servers:
+            raise UnknownToolError(f"no MCP server named {server!r}")
+        if self.unlistable is not None:
+            raise self.unlistable
+        return [tool for tool in self.tools if tool.server == server]
 
     async def call(
         self,
@@ -99,6 +120,11 @@ class BrokenAuditStore(InMemoryAuditStore):
         return await super().append(event)
 
 
+def trusting(upstreams: FakeUpstreams, pins: PinStore | None = None) -> DefinitionCheck:
+    """For tests about something else: every tool is approved when first seen."""
+    return DefinitionCheck(upstreams, pins or InMemoryPinStore(), FirstSight.TRUST)
+
+
 def a_gateway(
     policy: FixedPolicy,
     upstreams: FakeUpstreams | None = None,
@@ -106,7 +132,9 @@ def a_gateway(
     limits: ToolLimits | None = None,
 ) -> tuple[ToolGateway, FakeUpstreams, InMemoryAuditStore]:
     upstreams, store = upstreams or FakeUpstreams(), store or InMemoryAuditStore()
-    gateway = ToolGateway(upstreams, policy, AuditLog(store), limits or ToolLimits())
+    gateway = ToolGateway(
+        upstreams, trusting(upstreams), policy, AuditLog(store), limits or ToolLimits()
+    )
     return gateway, upstreams, store
 
 
@@ -129,6 +157,8 @@ async def test_an_allowed_call_is_forwarded_and_audited_before_and_after() -> No
         "arguments": {"sql": "SELECT 1"},
         "decision": "allow",
         "reasons": ["sql-select"],
+        "definition_sha256": definition_of(QUERY).fingerprint,
+        "definition_approved_by": "first-sight",
     }
     assert completed["action"] == "tool.call.completed"
     assert completed["details"] == {
@@ -344,8 +374,8 @@ async def a_held_call(
     )
     upstreams, audit = FakeUpstreams(), audit or InMemoryAuditStore()
     gateway = ToolGateway(
-        upstreams, FixedPolicy(Decision.REQUIRE_APPROVAL, "fs-move"), AuditLog(audit),
-        limits or ToolLimits(), hold=hold,
+        upstreams, trusting(upstreams), FixedPolicy(Decision.REQUIRE_APPROVAL, "fs-move"),
+        AuditLog(audit), limits or ToolLimits(), hold=hold,
     )  # fmt: skip
     result: list[ToolResult] = []
 

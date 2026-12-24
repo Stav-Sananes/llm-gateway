@@ -7,10 +7,12 @@ from datetime import UTC, datetime
 import anyio
 
 from llm_gateway.tools.pinning import (
+    MAX_PINS_PER_SERVER,
     TRUSTED_ON_FIRST_SIGHT,
     FirstSight,
     PinsUnavailableError,
     ToolDefinition,
+    ToolKey,
     ToolPin,
 )
 
@@ -23,11 +25,18 @@ class InMemoryPinStore:
         self.down = False
 
     async def observe(
-        self, definition: ToolDefinition, first_sight: FirstSight, at: datetime
-    ) -> ToolPin:
+        self, definitions: Sequence[ToolDefinition], first_sight: FirstSight, at: datetime
+    ) -> dict[ToolKey, ToolPin]:
         await self._round_trip()
-        key = (definition.server, definition.tool)
+        for definition in definitions:
+            self._observe(definition, first_sight, at)
+        return {d.key: self.pins[d.key] for d in definitions if d.key in self.pins}
+
+    def _observe(self, definition: ToolDefinition, first_sight: FirstSight, at: datetime) -> None:
+        key = definition.key
         pin = self.pins.get(key)
+        if pin is None and sum(k[0] == key[0] for k in self.pins) >= MAX_PINS_PER_SERVER:
+            return
         if pin is None and first_sight is FirstSight.TRUST:
             pin = ToolPin(*key, definition, approved_by=TRUSTED_ON_FIRST_SIGHT, approved_at=at)
         elif pin is None:
@@ -35,7 +44,6 @@ class InMemoryPinStore:
         elif definition not in (pin.approved, pin.pending):
             pin = replace(pin, pending=definition, pending_seen_at=at)
         self.pins[key] = pin
-        return pin
 
     async def approve(
         self, server: str, tool: str, fingerprint: str, by: str, at: datetime

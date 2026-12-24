@@ -1,9 +1,9 @@
 """The MCP aggregator's use case: every tool call is decided, audited, then forwarded.
 
-    check name and size ─► decide (Cedar) ─► audit "tool.call.decided"
-        ─► denied → refusal
+    check name and size ─► decide (Cedar) ─► check the definition ─► audit "tool.call.decided"
+        ─► denied, or the tool's definition is not approved → refusal
         ─► needs approval → held until a human decides ─► audit "tool.call.approval"
-              ├► approved → upstream ─► audit the outcome
+              ├► approved → check the definition again → upstream ─► audit the outcome
               └► rejected / expired → refusal
         └► allowed → upstream ─► audit the outcome
 
@@ -34,6 +34,12 @@ from llm_gateway.audit.ports import AuditUnavailableError
 from llm_gateway.policy.model import Decision, ToolCall
 from llm_gateway.policy.ports import PolicyEngine
 from llm_gateway.tenancy.model import Tenant
+from llm_gateway.tools.definition_check import (
+    CheckedTool,
+    DefinitionCheck,
+    Refusal,
+    unavailable,
+)
 from llm_gateway.tools.model import (
     ArgumentsTooLargeError,
     OutcomeUnknownError,
@@ -59,19 +65,22 @@ class ToolGateway:
     def __init__(
         self,
         upstreams: UpstreamServers,
+        definitions: DefinitionCheck,
         policy: PolicyEngine,
         audit: AuditLog,
         limits: ToolLimits = DEFAULT_LIMITS,
         hold: ApprovalHold | None = None,  # None: calls needing approval are refused
     ) -> None:
         self._upstreams = upstreams
+        self._definitions = definitions
         self._policy = policy
         self._audit = audit
         self._limits = limits
         self._hold = hold
 
     async def list_tools(self, tenant: Tenant) -> Sequence[ToolSpec]:
-        return await self._upstreams.list_tools(tenant)
+        """Raises PinsUnavailableError."""
+        return await self._definitions.approved_tools(tenant)
 
     async def call(
         self,
@@ -101,6 +110,12 @@ class ToolGateway:
             return ToolResult.error(str(error))
         # Off the event loop: deriving facts parses SQL, which takes a while on big inputs.
         decision = await anyio.to_thread.run_sync(self._policy.decide, call)
+        # After the policy: only the audit record comes between this check and the call.
+        checked = (
+            await self._definitions.on_file(call)
+            if decision.decision is Decision.DENY
+            else await self._definitions.check(tenant, call, _left(deadline))
+        )
         await self._audit.record(
             tenant.id,
             "tool.call.decided",
@@ -109,12 +124,15 @@ class ToolGateway:
                 "arguments": dict(arguments),
                 "decision": decision.decision.value,
                 "reasons": list(decision.reasons),
+                **checked.evidence,
             },
         )
         if decision.decision is Decision.DENY:
             return ToolResult.error(f"Denied by policy: {', '.join(decision.reasons)}")
+        if checked.refusal is not None:
+            return await self._not_sent(tenant, call, checked.refusal)
         if decision.decision is Decision.REQUIRE_APPROVAL:
-            return await self._held(tenant, call, decision.reasons, client, deadline)
+            return await self._held(tenant, call, decision.reasons, client, deadline, checked)
         return await self._forward(tenant, call, deadline)
 
     async def _held(
@@ -124,11 +142,14 @@ class ToolGateway:
         reasons: Sequence[str],
         client: Waiter,
         deadline: float,
+        checked: CheckedTool,
     ) -> ToolResult:
         if self._hold is None:
             return ToolResult.error("This call needs a human's approval, which isn't set up.")
         try:
-            approval = await self._hold.wait(call, reasons, client)
+            # Whatever came before the hold (a slow check) comes off the wait, not off the call.
+            within_s = _left(deadline) - self._limits.held_call_s
+            approval = await self._hold.wait(call, reasons, client, within_s)
         except TooManyPendingError:
             return ToolResult.error(
                 "Too many of this tenant's calls are already waiting for approval."
@@ -146,18 +167,22 @@ class ToolGateway:
                 "status": approval.status.value,
                 "decided_by": approval.decided_by,
                 "note": approval.note,
+                "definition_sha256": checked.fingerprint,
             },
         )
         if approval.status is ApprovalStatus.APPROVED:
+            # What was judged before the wait is judged again here, in the time that is left.
+            now = await self._definitions.check_again(tenant, call, checked, _left(deadline))
+            if now.refusal is not None:
+                return await self._not_sent(tenant, call, now.refusal, now.evidence)
             return await self._forward(tenant, call, deadline)
         if approval.status is ApprovalStatus.REJECTED:
             why = f": {approval.note}" if approval.note else ""
             return ToolResult.error(f"Rejected by {approval.decided_by}{why}")
         if approval.status is ApprovalStatus.ABANDONED:
             return ToolResult.error("The call was abandoned: its client stopped waiting.")
-        return ToolResult.error(
-            f"Nobody approved this call within {self._hold.timeout_s:g} seconds."
-        )
+        waited_s = (approval.expires_at - approval.requested_at).total_seconds()
+        return ToolResult.error(f"Nobody approved this call within {round(waited_s, 1):g} seconds.")
 
     def _checked_call(
         self, tenant: Tenant, qualified_name: str, arguments: Mapping[str, Any]
@@ -172,15 +197,12 @@ class ToolGateway:
 
     async def _forward(self, tenant: Tenant, call: ToolCall, deadline: float) -> ToolResult:
         # Waiting for approval has used some of the client's time: the call gets the rest.
-        within_s = deadline - anyio.current_time()
         try:
             result = await self._upstreams.call(
-                tenant, call.server, call.tool, call.arguments, within_s
+                tenant, call.server, call.tool, call.arguments, _left(deadline)
             )
         except (UnknownToolError, UpstreamUnavailableError) as error:
-            logger.warning("tool call %s not sent: %s", call.qualified_name, error)
-            await self._record_outcome(tenant, call, "tool.call.failed", {"error": str(error)})
-            return ToolResult.error(f"{call.qualified_name} is unavailable. The call was not sent.")
+            return await self._not_sent(tenant, call, unavailable(call, str(error)))
         except OutcomeUnknownError as error:
             logger.warning("tool call %s may have run: %s", call.qualified_name, error)
             await self._record_outcome(
@@ -208,6 +230,18 @@ class ToolGateway:
             )
         return result
 
+    async def _not_sent(
+        self,
+        tenant: Tenant,
+        call: ToolCall,
+        refusal: Refusal,
+        evidence: Mapping[str, Any] | None = None,
+    ) -> ToolResult:
+        logger.warning("tool call %s not sent: %s", call.qualified_name, refusal.cause)
+        details = {"error": refusal.cause, **(evidence or {})}
+        await self._record_outcome(tenant, call, "tool.call.failed", details)
+        return ToolResult.error(refusal.message)
+
     async def _record_outcome(
         self, tenant: Tenant, call: ToolCall, action: str, details: dict[str, Any]
     ) -> None:
@@ -231,6 +265,10 @@ def result_fingerprint(result: ToolResult) -> dict[str, Any]:
         default=str,
     ).encode()
     return {"result_bytes": len(payload), "result_sha256": hashlib.sha256(payload).hexdigest()}
+
+
+def _left(deadline: float) -> float:
+    return deadline - anyio.current_time()
 
 
 def _json_size(arguments: Mapping[str, Any]) -> int:

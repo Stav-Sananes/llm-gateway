@@ -21,7 +21,7 @@ from tests.support.approvals import InMemoryApprovalStore
 from tests.support.in_memory_audit_store import InMemoryAuditStore
 from tests.support.in_memory_key_cache import InMemoryKeyCache
 from tests.support.in_memory_tenant_store import InMemoryTenantStore
-from tests.unit.test_tool_gateway import FakeUpstreams, FixedPolicy
+from tests.unit.test_tool_gateway import FakeUpstreams, FixedPolicy, trusting
 
 pytestmark = pytest.mark.anyio
 
@@ -51,7 +51,10 @@ class HoldingEndpoint:
         self._tenants, self._keys = InMemoryTenantStore(), InMemoryKeyCache()
         hold = ApprovalHold(self.approvals, HoldSettings(timeout_s=0.3, poll_s=0.001))
         policy = FixedPolicy(Decision.REQUIRE_APPROVAL)
-        tools = ToolGateway(self.upstreams, policy, AuditLog(InMemoryAuditStore()), hold=hold)
+        tools = ToolGateway(
+            self.upstreams, trusting(self.upstreams), policy, AuditLog(InMemoryAuditStore()),
+            hold=hold,
+        )  # fmt: skip
         limiter = InMemoryRateLimiter(burst, 0.001, clock=lambda: 0.0)
         self._app, self._sessions = build_mcp_app(
             build_mcp_server(tools, limiter),

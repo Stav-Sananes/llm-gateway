@@ -16,6 +16,14 @@ class UpstreamServers(Protocol):
         """Every tool of every reachable server. Unreachable servers are left out."""
         ...
 
+    async def tools_of(
+        self, tenant: Tenant, server: str, within_s: float = math.inf
+    ) -> Sequence[ToolSpec]:
+        """What one server offers now, if it says so in `within_s` and its own time limit.
+
+        Raises UnknownToolError (no such server) or UpstreamUnavailableError."""
+        ...
+
     async def call(
         self,
         tenant: Tenant,

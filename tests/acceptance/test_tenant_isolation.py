@@ -20,6 +20,7 @@ from pydantic import SecretStr
 from harness.demo_mcp.billing import INVOICE_IDS, TENANTS, connect, reset_to_seed
 from llm_gateway.config import Settings
 from llm_gateway.main import build_app
+from llm_gateway.tools.pinning import FirstSight
 from tests.support.backing_services import new_api_key
 from tests.support.servers import serving, unused_local_url
 from tests.unit.test_upstream_jwt import GATEWAY, GATEWAY_KEY, public_pem
@@ -59,6 +60,7 @@ def _settings(services: Settings, billing_url: str) -> Settings:
     return services.model_copy(
         update={
             "mcp_servers": {"billing": billing_url},
+            "tool_first_sight": FirstSight.TRUST,  # this test is about tenants, not review
             "policy_file": str(LAB_POLICY),
             "upstream_token_private_key": SecretStr(GATEWAY_KEY),
             "upstream_token_issuer": GATEWAY,

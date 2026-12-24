@@ -3,6 +3,8 @@
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from llm_gateway.tools.pinning import FirstSight
+
 # Kept back from the MCP client's own timeout: auth, the audit writes and the network.
 ANSWER_MARGIN_S = 5.0
 # What a call approved at the very last moment still gets to reach its server and answer.
@@ -71,6 +73,9 @@ class Settings(BaseSettings):
     # Upstream MCP servers behind /mcp, as JSON: {"sql": "http://sql:8000/mcp", ...}.
     # Names become tool prefixes (`sql__query`), so they must not contain "__" or end in "_".
     mcp_servers: dict[str, str] = Field(default_factory=dict)
+    # A tool never seen before: "hold" keeps it from clients until a person approves its
+    # definition (`llm-gateway tools`), "trust" lets it through. A changed tool always waits.
+    tool_first_sight: FirstSight = FirstSight.HOLD
     # One deadline for each upstream MCP operation (connect, initialize, call).
     # Keep it under 60, the lifetime of an upstream token: a server refuses requests that a slow
     # operation starts after that.

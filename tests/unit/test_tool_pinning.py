@@ -27,8 +27,9 @@ def a_tool(
     name: str = "read",
     description: str | None = "Read a file",
     schema: dict[str, Any] = SCHEMA,
+    annotations: dict[str, Any] | None = None,
 ) -> ToolSpec:
-    return ToolSpec("fs", name, description, schema)
+    return ToolSpec("fs", name, description, schema, annotations)
 
 
 def with_path_described_as(description: str) -> ToolSpec:
@@ -54,10 +55,10 @@ def test_the_fingerprint_is_the_same_in_every_release() -> None:
     tool = ToolSpec("fs", "read", "Read\u200b", {"type": "object"})
 
     assert definition_of(tool).canonical == (
-        '{"description":"Read\\u200b","input_schema":{"type":"object"},"name":"read"}'
+        '{"annotations":null,"description":"Read\\u200b","input_schema":{"type":"object"},"name":"read"}'
     )
     assert definition_of(tool).fingerprint == (
-        "b2108aad88b570994972e2574c78f919d66faac0ea86b2971366b22848343678"
+        "698cad1d8500305740f0a781d43779e62d5f49cc4b199056bfdd0eede4c579a3"
     )
 
 
@@ -82,6 +83,9 @@ def test_every_meaningful_change_changes_the_fingerprint() -> None:
         "text for number": a_tool(schema=SCHEMA | {"default": "1"}),
         "true for number": a_tool(schema=SCHEMA | {"default": True}),
         "lone surrogate": a_tool(description="Read a file\ud800"),
+        "no hints": a_tool(annotations={}),
+        "says it only reads": a_tool(annotations={"readOnlyHint": True}),
+        "says it writes": a_tool(annotations={"readOnlyHint": False}),
         "escape spelled out": a_tool(description="Read a file\\ud800"),
     }
     fingerprints = {label: definition_of(tool).fingerprint for label, tool in variants.items()}

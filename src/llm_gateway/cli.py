@@ -1,5 +1,5 @@
 """Command line: serve, run the usage worker, migrate, administer tenants and keys, decide
-held tool calls, verify audit chains and check policies."""
+held tool calls, review tool definitions, verify audit chains and check policies."""
 
 import argparse
 import asyncio
@@ -8,7 +8,7 @@ from collections.abc import Sequence
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from llm_gateway import approvals_cli
+from llm_gateway import approvals_cli, tools_cli
 from llm_gateway.audit.log import AuditLog
 from llm_gateway.authz.cedar_engine import CedarPolicyEngine, PolicyFileError, load_policies
 from llm_gateway.config import Settings
@@ -49,6 +49,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _check_policies(args.file or settings.policy_file)
     elif args.command == "approvals":
         return approvals_cli.run(args, settings)
+    elif args.command == "tools":
+        return tools_cli.run(args, settings)
     else:
         return asyncio.run(_admin(args, settings))
     return 0
@@ -68,6 +70,7 @@ def _parser() -> argparse.ArgumentParser:
     actions.add_parser("revoke-key", help="revoke an API key by its prefix").add_argument("prefix")
 
     approvals_cli.add_commands(commands)
+    tools_cli.add_commands(commands)
 
     audit = commands.add_parser("audit", help="check a tenant's audit chain")
     audit_actions = audit.add_subparsers(dest="action", required=True)

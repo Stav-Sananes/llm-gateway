@@ -18,12 +18,14 @@ from llm_gateway.tenancy.auth import Authenticator
 from llm_gateway.tenancy.keys import issue_key
 from llm_gateway.tenancy.model import Tenant
 from llm_gateway.tenancy.ports import TenantStoreUnavailableError
+from llm_gateway.tools.definition_check import PINS_UNAVAILABLE
 from llm_gateway.tools.gateway import ToolGateway
 from llm_gateway.tools.model import ToolSpec
 from tests.support.in_memory_audit_store import InMemoryAuditStore
 from tests.support.in_memory_key_cache import InMemoryKeyCache
+from tests.support.in_memory_pin_store import InMemoryPinStore
 from tests.support.in_memory_tenant_store import InMemoryTenantStore
-from tests.unit.test_tool_gateway import FakeUpstreams, FixedPolicy
+from tests.unit.test_tool_gateway import FakeUpstreams, FixedPolicy, trusting
 
 pytestmark = pytest.mark.anyio
 
@@ -44,8 +46,12 @@ class DownTenantStore(InMemoryTenantStore):
 
 
 async def test_auth_with_the_tenant_store_down_is_a_503_not_a_401() -> None:
+    upstreams = FakeUpstreams()
     tools = ToolGateway(
-        FakeUpstreams(), FixedPolicy(Decision.ALLOW), AuditLog(InMemoryAuditStore())
+        upstreams,
+        trusting(upstreams),
+        FixedPolicy(Decision.ALLOW),
+        AuditLog(InMemoryAuditStore()),
     )
     app, _ = build_mcp_app(
         build_mcp_server(tools, InMemoryRateLimiter(10, 1.0)),
@@ -79,7 +85,10 @@ class LimitedEndpoint:
         self.policy = FixedPolicy(Decision.ALLOW)
         self.audit = InMemoryAuditStore()
         self._tenants, self._keys = InMemoryTenantStore(), InMemoryKeyCache()
-        tools = ToolGateway(self.upstreams, self.policy, AuditLog(self.audit))
+        self.pins = InMemoryPinStore()
+        tools = ToolGateway(
+            self.upstreams, trusting(self.upstreams, self.pins), self.policy, AuditLog(self.audit)
+        )
         limiter = InMemoryRateLimiter(burst, 0.1, clock=lambda: self.now)
         self._app, self._sessions = build_mcp_app(
             build_mcp_server(tools, limiter, admission),
@@ -234,3 +243,18 @@ async def test_a_rate_limited_call_takes_no_place_from_other_tenants() -> None:
 
     assert "Rate limit" in refusal(refused)
     assert len(shed) == 1  # only the first call got as far as admission
+
+
+async def test_with_the_pin_store_down_a_listing_is_an_error_not_an_empty_list(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    endpoint = LimitedEndpoint(burst=10)
+    endpoint.pins.down = True
+    async with endpoint.running() as client:
+        listed = await answer(client, LIST_TOOLS)
+        called = await self_contained_call(client)  # the SDK lists tools before this one
+
+    assert listed["error"]["message"] == PINS_UNAVAILABLE
+    assert refusal(called) == f"{PINS_UNAVAILABLE} The call was not sent."
+    assert endpoint.upstreams.calls == []
+    assert "Traceback" not in caplog.text

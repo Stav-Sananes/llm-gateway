@@ -5,11 +5,14 @@ import math
 import time
 import tracemalloc
 from collections.abc import AsyncIterator, Iterator
+from typing import Any
 from uuid import UUID
 
 import anyio
 import httpx
 import pytest
+from mcp import types
+from mcp.server.lowlevel import Server
 from mcp.server.mcpserver import MCPServer
 from starlette.responses import JSONResponse, RedirectResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -29,6 +32,7 @@ from harness.fake_mcp import (
 from llm_gateway.providers.mcp_upstreams import HttpMcpUpstreams
 from llm_gateway.tenancy.model import Tenant
 from llm_gateway.tools.model import (
+    MAX_TOOLS_PER_SERVER,
     OutcomeUnknownError,
     ToolResult,
     UnknownToolError,
@@ -153,6 +157,57 @@ async def test_a_hung_server_does_not_hide_the_others(sql_url: str) -> None:
 def test_server_names_that_would_break_tool_names_are_refused(name: str) -> None:
     with pytest.raises(ValueError, match="must be non-empty"):
         HttpMcpUpstreams({name: "http://x"}, timeout_s=5)
+
+
+def paging_server(pages: int, per_page: int) -> ASGIApp:
+    async def list_tools(ctx: Any, params: types.PaginatedRequestParams | None) -> Any:
+        page = int(params.cursor) if params and params.cursor else 0
+        hints = types.ToolAnnotations(read_only_hint=True)
+        tools = [
+            types.Tool(name=f"t{page}_{n}", input_schema={"type": "object"}, annotations=hints)
+            for n in range(per_page)
+        ]
+        more = str(page + 1) if page + 1 < pages else None
+        return types.ListToolsResult(tools=tools, next_cursor=more)
+
+    server: Server[Any] = Server("paging", on_list_tools=list_tools)
+    return server.streamable_http_app(stateless_http=True, json_response=True)
+
+
+async def test_one_servers_tools_come_from_every_page_with_their_annotations() -> None:
+    with serving(paging_server(pages=3, per_page=2)) as url:
+        tools = await HttpMcpUpstreams({"fs": f"{url}/mcp"}, 5).tools_of(ACME, "fs")
+
+    assert [tool.name for tool in tools] == ["t0_0", "t0_1", "t1_0", "t1_1", "t2_0", "t2_1"]
+    assert tools[0].annotations == {"readOnlyHint": True}
+
+
+async def test_an_endless_list_is_cut_at_the_limit(caplog: pytest.LogCaptureFixture) -> None:
+    with serving(paging_server(pages=1_000_000, per_page=100)) as url:
+        tools = await HttpMcpUpstreams({"fs": f"{url}/mcp"}, 5).tools_of(ACME, "fs")
+
+    assert len(tools) == MAX_TOOLS_PER_SERVER
+    assert "the rest are left out" in caplog.text
+
+
+async def test_the_tools_of_a_server_that_is_unknown_or_down_are_an_error() -> None:
+    upstreams = HttpMcpUpstreams({"gone": unused_local_url()}, timeout_s=5)
+
+    with pytest.raises(UnknownToolError):
+        await upstreams.tools_of(ACME, "nope")
+    with pytest.raises(UpstreamUnavailableError, match=r"^ConnectError$"):
+        await upstreams.tools_of(ACME, "gone")
+
+
+@pytest.mark.parametrize("within_s", [0.3, 0, -1])
+async def test_a_servers_tools_are_waited_for_only_as_long_as_the_caller_can(
+    within_s: float,
+) -> None:
+    started = time.monotonic()
+    with silent_local_url() as url, pytest.raises(UpstreamUnavailableError, match="TimeoutError"):
+        await HttpMcpUpstreams({"hung": url}, 30).tools_of(ACME, "hung", within_s)
+
+    assert time.monotonic() - started < 3
 
 
 # Did the call run? `ran` is what the server really did, whatever the gateway was told.

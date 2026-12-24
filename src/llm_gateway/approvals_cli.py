@@ -49,7 +49,7 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
         elif args.action == "show":
             print(_details(await desk.show(args.id)))
         else:
-            by = args.by if args.by is not None else _login()
+            by = args.by if args.by is not None else login()
             if not args.yes and not _confirmed(await desk.show(args.id), args.action):
                 print("nothing decided")
                 return 1
@@ -67,7 +67,7 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
-def _login() -> str:
+def login() -> str:
     try:
         return getpass.getuser()
     except (KeyError, OSError) as error:  # no passwd entry, as in many containers

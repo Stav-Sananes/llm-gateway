@@ -2,6 +2,7 @@ import pytest
 from pydantic import ValidationError
 
 from llm_gateway.config import Settings
+from llm_gateway.tools.pinning import FirstSight
 
 
 @pytest.mark.parametrize(
@@ -70,3 +71,11 @@ def test_a_hold_that_leaves_no_time_for_the_call_stops_startup_and_says_what_to_
 def test_admission_limits_must_be_positive(field: str) -> None:
     with pytest.raises(ValueError, match=field):
         Settings.model_validate({field: 0})
+
+
+def test_a_tool_nobody_has_seen_is_held_unless_the_setting_says_trust(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert Settings().tool_first_sight is FirstSight.HOLD
+    monkeypatch.setenv("GATEWAY_TOOL_FIRST_SIGHT", "trust")
+    assert Settings().tool_first_sight is FirstSight.TRUST

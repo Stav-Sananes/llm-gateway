@@ -28,6 +28,7 @@ from llm_gateway.providers.response_limit import limit_body
 from llm_gateway.tenancy.model import Tenant
 from llm_gateway.tenancy.upstream_token import UpstreamTokenIssuer
 from llm_gateway.tools.model import (
+    MAX_TOOLS_PER_SERVER,
     SEPARATOR,
     OutcomeUnknownError,
     ToolLimits,
@@ -72,7 +73,7 @@ class HttpMcpUpstreams:
 
     async def list_tools(self, tenant: Tenant) -> Sequence[ToolSpec]:
         listed = await asyncio.gather(
-            *(self._tools_of(tenant, name) for name in self._servers), return_exceptions=True
+            *(self.tools_of(tenant, name) for name in self._servers), return_exceptions=True
         )
         tools: list[ToolSpec] = []
         for name, result in zip(self._servers, listed, strict=True):
@@ -112,15 +113,23 @@ class HttpMcpUpstreams:
             structured_content=answer.structured_content,
         )
 
-    async def _tools_of(self, tenant: Tenant, server: str) -> list[ToolSpec]:
+    async def tools_of(
+        self, tenant: Tenant, server: str, within_s: float = math.inf
+    ) -> list[ToolSpec]:
+        url = self._url(server)
         delivery = _Delivery(self._max_response_bytes)
         try:
-            with anyio.fail_after(self._timeout_s):
-                async with self._session(tenant, self._url(server), delivery) as session:
-                    listed = await session.list_tools()
+            with anyio.fail_after(min(self._timeout_s, within_s)):
+                async with self._session(tenant, url, delivery) as session:
+                    listed = await _list_tools(session)
         except Exception as error:
             raise UpstreamUnavailableError(delivery.cause_of(error)) from error
-        return [ToolSpec(server, t.name, t.description, t.input_schema) for t in listed.tools]
+        if len(listed) > MAX_TOOLS_PER_SERVER:
+            logger.warning(
+                "MCP server %s offers over %d tools; the rest are left out",
+                server, MAX_TOOLS_PER_SERVER,
+            )  # fmt: skip
+        return [_spec(server, tool) for tool in listed[:MAX_TOOLS_PER_SERVER]]
 
     def _url(self, server: str) -> str:
         try:
@@ -153,6 +162,24 @@ class HttpMcpUpstreams:
 
 def _has_credentials(url: str) -> bool:
     return bool(httpx2.URL(url).userinfo)
+
+
+async def _list_tools(session: ClientSession) -> list[types.Tool]:
+    """Every page, until there are too many tools."""
+    page = await session.list_tools()
+    tools = page.tools
+    while page.next_cursor is not None and len(tools) <= MAX_TOOLS_PER_SERVER:
+        params = types.PaginatedRequestParams(cursor=page.next_cursor)
+        page = await session.list_tools(params=params)
+        tools = tools + page.tools
+    return tools
+
+
+def _spec(server: str, tool: types.Tool) -> ToolSpec:
+    annotations = None
+    if tool.annotations is not None:
+        annotations = tool.annotations.model_dump(mode="json", by_alias=True, exclude_none=True)
+    return ToolSpec(server, tool.name, tool.description, tool.input_schema, annotations)
 
 
 async def _call_tool(

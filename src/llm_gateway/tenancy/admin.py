@@ -1,8 +1,10 @@
 import uuid
+from contextlib import suppress
 
 from llm_gateway.tenancy.keys import IssuedKey, issue_key
 from llm_gateway.tenancy.model import StoredKey, Tenant
 from llm_gateway.tenancy.ports import (
+    DuplicateTenantError,
     KeyCache,
     KeyCacheUnavailableError,
     KeyNotFoundError,
@@ -15,6 +17,21 @@ class KeyCacheNotClearedError(Exception):
     """The key was revoked, but its cache entry could not be removed."""
 
 
+OPERATORS = "_operators"  # not a customer: owns the audit chain of gateway-wide decisions
+
+
+async def operators_of(store: TenantStore) -> Tenant:
+    """Created on first use. It has no API key, so nobody can call the gateway as it."""
+    found = await store.tenant_named(OPERATORS)
+    if found is None:
+        with suppress(DuplicateTenantError):  # someone else has just created it
+            await store.add_tenant(Tenant(id=uuid.uuid4(), name=OPERATORS))
+        found = await store.tenant_named(OPERATORS)
+    if found is None:
+        raise TenantNotFoundError(f"no tenant named {OPERATORS!r}")
+    return found
+
+
 class TenantAdmin:
     def __init__(self, store: TenantStore, cache: KeyCache) -> None:
         self._store = store
@@ -24,6 +41,8 @@ class TenantAdmin:
         """
         Create a new tenant with the given name.
         """
+        if name == OPERATORS:
+            raise DuplicateTenantError(f"the name {name!r} is reserved")
         tenant_id = uuid.uuid4()
         tenant = Tenant(id=tenant_id, name=name)
         await self._store.add_tenant(tenant)
@@ -34,7 +53,7 @@ class TenantAdmin:
         Issue a key for the tenant. The plaintext is returned once; only its hash is stored.
         """
         tenant = await self._store.tenant_named(name=tenant_name)
-        if tenant is None:
+        if tenant is None or tenant.name == OPERATORS:  # with a key, a caller would share its chain
             raise TenantNotFoundError(f"no tenant named {tenant_name!r}")
         issued_key = issue_key()
         await self._store.add_key(

@@ -26,7 +26,7 @@ from llm_gateway.authz.cedar_engine import CedarPolicyEngine, load_policies
 from llm_gateway.cache.semantic import CacheBreakers, CacheSettings, SemanticCache
 from llm_gateway.chat.ports import ChatProvider, ProviderSwitches
 from llm_gateway.chat.use_case import NO_SWITCH_RECORDING, ChatCompletions
-from llm_gateway.config import ANSWER_MARGIN_S, Settings
+from llm_gateway.config import ANSWER_MARGIN_S, MIN_HELD_CALL_S, Settings
 from llm_gateway.http.admission import Admission, AdmissionLimits, LoopLag
 from llm_gateway.http.app import create_app
 from llm_gateway.http.mcp_cancel import CancelNotices
@@ -51,6 +51,7 @@ from llm_gateway.routing.router import Router, Target
 from llm_gateway.storage.approval_store import PostgresApprovalStore
 from llm_gateway.storage.audit_store import PostgresAuditStore
 from llm_gateway.storage.key_cache import RedisKeyCache
+from llm_gateway.storage.pin_store import PostgresPinStore
 from llm_gateway.storage.qdrant_cache import QdrantAnswerStore
 from llm_gateway.storage.rate_limiter import RedisRateLimiter
 from llm_gateway.storage.tenant_store import PostgresTenantStore
@@ -59,6 +60,7 @@ from llm_gateway.storage.usage_store import PostgresUsageStore
 from llm_gateway.storage.usage_stream import RedisUsageQueue, RedisUsageStream
 from llm_gateway.tenancy.auth import Authenticator
 from llm_gateway.tenancy.upstream_token import UpstreamTokenIssuer
+from llm_gateway.tools.definition_check import DefinitionCheck
 from llm_gateway.tools.gateway import ToolGateway
 from llm_gateway.tools.model import ToolLimits
 from llm_gateway.usage.ports import UsageQueueUnavailableError, UsageRecorder
@@ -291,19 +293,22 @@ def build_app(settings: Settings) -> FastAPI:
             max_pending_per_tenant=settings.approval_max_pending_per_tenant,
         ),
     )
+    upstreams = HttpMcpUpstreams(
+        settings.mcp_servers,
+        settings.mcp_timeout_s,
+        build_upstream_tokens(settings),
+        settings.mcp_max_result_bytes,
+    )
     tools = ToolGateway(
-        HttpMcpUpstreams(
-            settings.mcp_servers,
-            settings.mcp_timeout_s,
-            build_upstream_tokens(settings),
-            settings.mcp_max_result_bytes,
-        ),
+        upstreams,
+        DefinitionCheck(upstreams, PostgresPinStore(engine), settings.tool_first_sight),
         policy,
         audit,
         ToolLimits(
             settings.mcp_max_argument_bytes,
             settings.mcp_max_result_bytes,
             answer_within_s=settings.mcp_client_timeout_s - ANSWER_MARGIN_S,
+            held_call_s=MIN_HELD_CALL_S,
         ),
         hold=hold,
     )

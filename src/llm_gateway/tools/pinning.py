@@ -7,7 +7,7 @@ latest different one seen, so the two can be compared before the new one is appr
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -21,6 +21,10 @@ TRUSTED_ON_FIRST_SIGHT = "first-sight"  # approved_by when no human looked at it
 _MAX_NAME_CHARS = 256
 # Real definitions are a few KB. An upstream must not choose how much we store.
 _MAX_DEFINITION_BYTES = 256 * 1024
+# Over all time: above what one listing can hold, so that tools can be renamed.
+MAX_PINS_PER_SERVER = 1000
+
+type ToolKey = tuple[str, str]  # server, tool
 
 
 class UnpinnableDefinitionError(ValueError):
@@ -36,6 +40,10 @@ class ToolDefinition:
     canonical: str  # ASCII JSON: invisible and look-alike characters show up as \u escapes
 
     @property
+    def key(self) -> ToolKey:
+        return self.server, self.tool
+
+    @property
     def fingerprint(self) -> str:
         return hashlib.sha256(self.canonical.encode()).hexdigest()
 
@@ -49,6 +57,7 @@ def definition_of(spec: ToolSpec) -> ToolDefinition:
             "name": spec.name,
             "description": spec.description,
             "input_schema": dict(spec.input_schema),
+            "annotations": None if spec.annotations is None else dict(spec.annotations),
         }
     )
     if len(canonical) > _MAX_DEFINITION_BYTES:
@@ -101,9 +110,11 @@ class PinsUnavailableError(Exception):
 
 class PinStore(Protocol):
     async def observe(
-        self, definition: ToolDefinition, first_sight: FirstSight, at: datetime
-    ) -> ToolPin:
-        """Record what an upstream serves now, atomically, and return the tool's pin.
+        self, definitions: Sequence[ToolDefinition], first_sight: FirstSight, at: datetime
+    ) -> Mapping[ToolKey, ToolPin]:
+        """Record what upstreams serve now, atomically, and return those tools' pins. Holds at
+        most one definition per tool. A new tool of a server that already has
+        MAX_PINS_PER_SERVER gets no pin, so it is not approved.
 
         `first_sight` only matters for a tool with no pin yet. When several gateways see a
         new tool at once, one definition is first and any different one is a change. A

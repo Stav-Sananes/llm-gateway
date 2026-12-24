@@ -1,0 +1,170 @@
+"""Only a tool whose definition a person approved is listed or run (see pinning.py).
+
+A call is checked against what the server offers at that moment, not against an earlier
+listing: the server can change a tool in between. It can still change it after this check,
+and it can change what a tool does without touching the definition. Neither shows here.
+"""
+
+import logging
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+from llm_gateway.policy.model import ToolCall
+from llm_gateway.tenancy.model import Tenant
+from llm_gateway.tools.model import ToolSpec, UnknownToolError, UpstreamUnavailableError
+from llm_gateway.tools.pinning import (
+    FirstSight,
+    PinStore,
+    PinsUnavailableError,
+    ToolDefinition,
+    ToolKey,
+    ToolPin,
+    UnpinnableDefinitionError,
+    definition_of,
+)
+from llm_gateway.tools.ports import UpstreamServers
+
+logger = logging.getLogger(__name__)
+
+PINS_UNAVAILABLE = "The approved tool definitions can't be read right now."
+
+
+@dataclass(frozen=True)
+class Refusal:
+    """Why a call was not sent. Neither text quotes the server."""
+
+    cause: str  # for the audit chain
+    message: str  # for the client
+
+
+@dataclass(frozen=True)
+class CheckedTool:
+    """The definition a call was judged with. A call with a `refusal` must not be sent."""
+
+    fingerprint: str | None = None
+    approved_by: str | None = None
+    refusal: Refusal | None = None
+
+    @property
+    def evidence(self) -> Mapping[str, Any]:
+        return {
+            "definition_sha256": self.fingerprint,
+            "definition_approved_by": self.approved_by,
+        }
+
+
+class DefinitionCheck:
+    def __init__(self, upstreams: UpstreamServers, pins: PinStore, first_sight: FirstSight) -> None:
+        self._upstreams = upstreams
+        self._pins = pins
+        self._first_sight = first_sight
+
+    async def approved_tools(self, tenant: Tenant) -> Sequence[ToolSpec]:
+        """Raises PinsUnavailableError: an empty list would say that there are no tools."""
+        specs = await self._upstreams.list_tools(tenant)
+        definitions = _definitions(specs)
+        pins = await self._observe(definitions)
+        return [spec for spec in specs if _approved(definitions.get(_key(spec)), pins)]
+
+    async def check(self, tenant: Tenant, call: ToolCall, within_s: float) -> CheckedTool:
+        """Fetch the tool's definition from its server now, and compare it with the approved one."""
+        try:
+            offered = await self._upstreams.tools_of(tenant, call.server, within_s)
+        except UnknownToolError as error:
+            return CheckedTool(refusal=unavailable(call, str(error)))
+        except UpstreamUnavailableError as error:
+            return CheckedTool(refusal=unavailable(call, f"{call.server}: {error}"))
+        specs = [spec for spec in offered if spec.name == call.tool]
+        if not specs:
+            return CheckedTool(refusal=unavailable(call, f"{call.server} offers no such tool"))
+        definitions = _definitions(specs)
+        try:
+            pins = await self._observe(definitions)
+        except PinsUnavailableError as error:
+            message = f"{PINS_UNAVAILABLE} The call was not sent."
+            return CheckedTool(
+                refusal=Refusal(f"approved definitions unavailable: {error}", message)
+            )
+        definition = definitions.get((call.server, call.tool))
+        fingerprint = definition.fingerprint if definition else None
+        if not _approved(definition, pins):
+            return CheckedTool(fingerprint, refusal=_waiting_for_review(call))
+        return CheckedTool(fingerprint, pins[call.server, call.tool].approved_by)
+
+    async def check_again(
+        self, tenant: Tenant, call: ToolCall, before: CheckedTool, within_s: float
+    ) -> CheckedTool:
+        """After a wait. A newer definition doesn't do, even an approved one: whoever let this
+        call through did so for the tool as it was."""
+        now = await self.check(tenant, call, within_s)
+        if now.refusal is None and now.fingerprint != before.fingerprint:
+            return CheckedTool(now.fingerprint, now.approved_by, _changed_meanwhile(call))
+        return now
+
+    async def on_file(self, call: ToolCall) -> CheckedTool:
+        """The approved definition, without asking the server: enough to record a denial."""
+        try:
+            pin = await self._pins.get(call.server, call.tool)
+        except PinsUnavailableError:
+            return CheckedTool()
+        if pin is None or pin.approved is None:
+            return CheckedTool()
+        return CheckedTool(pin.approved.fingerprint, pin.approved_by)
+
+    async def _observe(
+        self, definitions: Mapping[ToolKey, ToolDefinition]
+    ) -> Mapping[ToolKey, ToolPin]:
+        now = datetime.now(UTC)
+        pins = await self._pins.observe(list(definitions.values()), self._first_sight, now)
+        for (server, tool), pin in pins.items():
+            if pin.pending_seen_at == now:  # once per change, not once per request
+                logger.warning(
+                    "tool %s of %s is new or has changed, and waits for review "
+                    "(llm-gateway tools list)", tool, server,
+                )  # fmt: skip
+        return pins
+
+
+def unavailable(call: ToolCall, cause: str) -> Refusal:
+    return Refusal(cause, f"{call.qualified_name} is unavailable. The call was not sent.")
+
+
+def _waiting_for_review(call: ToolCall) -> Refusal:
+    return Refusal(
+        "definition not approved",
+        f"{call.qualified_name} is waiting for review: its definition is new or has changed. "
+        "The call was not sent.",
+    )
+
+
+def _changed_meanwhile(call: ToolCall) -> Refusal:
+    return Refusal(
+        "definition changed while the call waited for approval",
+        f"{call.qualified_name} changed while the call waited for approval. The call was not sent.",
+    )
+
+
+def _key(spec: ToolSpec) -> ToolKey:
+    return spec.server, spec.name
+
+
+def _definitions(specs: Sequence[ToolSpec]) -> dict[ToolKey, ToolDefinition]:
+    """Leaves out each tool that has no single definition to approve; the others go on."""
+    offered = Counter(_key(spec) for spec in specs)
+    definitions = {}
+    for spec in specs:
+        try:
+            if offered[_key(spec)] > 1:
+                raise UnpinnableDefinitionError(f"{spec.name[:200]!r} is offered more than once")
+            definitions[_key(spec)] = definition_of(spec)
+        except UnpinnableDefinitionError as error:
+            logger.warning("a tool of %s is held: %s", spec.server, error)
+    return definitions
+
+
+def _approved(definition: ToolDefinition | None, pins: Mapping[ToolKey, ToolPin]) -> bool:
+    pin = pins.get(definition.key) if definition else None
+    return pin is not None and definition is not None and pin.approves(definition)

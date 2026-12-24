@@ -40,11 +40,14 @@ from llm_gateway.limits.ports import RateLimitedError, RateLimiter
 from llm_gateway.tenancy.auth import Authenticator, InvalidApiKeyError
 from llm_gateway.tenancy.model import Tenant
 from llm_gateway.tenancy.ports import TenantStoreUnavailableError
+from llm_gateway.tools.definition_check import PINS_UNAVAILABLE
 from llm_gateway.tools.gateway import ToolGateway
 from llm_gateway.tools.model import ToolResult
+from llm_gateway.tools.pinning import PinsUnavailableError
 
 # Ours, from the range the MCP spec leaves to implementations (-32000 to -32019).
 RATE_LIMITED = -32010
+DEFINITIONS_UNAVAILABLE = -32011
 
 
 def build_mcp_server(
@@ -62,7 +65,12 @@ def build_mcp_server(
             raise MCPError(
                 RATE_LIMITED, _retry_message(refused), {"retry_after_s": _whole_seconds(refused)}
             )
-        specs = await tools.list_tools(_tenant_of(ctx))
+        try:
+            specs = await tools.list_tools(_tenant_of(ctx))
+        except PinsUnavailableError:
+            if _is_lookup_for_a_call(ctx):
+                return types.ListToolsResult(tools=[])
+            raise MCPError(DEFINITIONS_UNAVAILABLE, PINS_UNAVAILABLE) from None
         return types.ListToolsResult(
             tools=[
                 types.Tool(

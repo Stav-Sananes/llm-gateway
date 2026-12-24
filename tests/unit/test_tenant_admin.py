@@ -1,6 +1,11 @@
 import pytest
 
-from llm_gateway.tenancy.admin import KeyCacheNotClearedError, TenantAdmin
+from llm_gateway.tenancy.admin import (
+    OPERATORS,
+    KeyCacheNotClearedError,
+    TenantAdmin,
+    operators_of,
+)
 from llm_gateway.tenancy.keys import hash_key
 from llm_gateway.tenancy.ports import (
     REVOKED,
@@ -103,3 +108,14 @@ async def test_revoking_with_the_cache_down_still_revokes_and_says_so(
         await admin.revoke_key(issued.prefix)
 
     assert await store.tenant_for_key(issued.key_hash) is None
+
+
+async def test_nobody_can_become_the_owner_of_the_operators_audit_chain(
+    store: InMemoryTenantStore, admin: TenantAdmin
+) -> None:
+    with pytest.raises(DuplicateTenantError):
+        await admin.create_tenant(OPERATORS)
+    await operators_of(store)
+
+    with pytest.raises(TenantNotFoundError):
+        await admin.create_key(OPERATORS)
