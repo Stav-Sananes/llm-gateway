@@ -33,15 +33,20 @@ return tostring(retry_after)
 
 
 class RedisRateLimiter:
-    def __init__(self, redis: Redis, capacity: int, refill_per_s: float) -> None:
+    """Limiters with the same key_prefix share their tenants' buckets, on every replica."""
+
+    def __init__(
+        self, redis: Redis, capacity: int, refill_per_s: float, key_prefix: str = "gw:rate"
+    ) -> None:
         self._take_from_bucket = redis.register_script(_TAKE_FROM_BUCKET)
         self._capacity = capacity
         self._refill_per_s = refill_per_s
+        self._key_prefix = key_prefix
 
     async def acquire(self, tenant_id: UUID) -> None:
         try:
             retry_after = await self._take_from_bucket(
-                keys=[f"gw:rate:{tenant_id}"], args=[self._capacity, self._refill_per_s]
+                keys=[f"{self._key_prefix}:{tenant_id}"], args=[self._capacity, self._refill_per_s]
             )
         except RedisError as error:
             raise LimiterUnavailableError(str(error)) from error

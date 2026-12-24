@@ -31,7 +31,7 @@ from llm_gateway.http.admission import Admission, AdmissionLimits, LoopLag
 from llm_gateway.http.app import create_app
 from llm_gateway.http.mcp_endpoint import build_mcp_app, build_mcp_server
 from llm_gateway.limits.policies import FailOpenRateLimiter, UnlimitedBudget
-from llm_gateway.limits.ports import TokenBudget
+from llm_gateway.limits.ports import RateLimiter, TokenBudget
 from llm_gateway.limits.token_bucket import InMemoryRateLimiter
 from llm_gateway.metrics import (
     CacheMetrics,
@@ -228,6 +228,14 @@ def build_chat(
     )
 
 
+def build_mcp_rate_limiter(settings: Settings, redis: Redis) -> RateLimiter:
+    burst, per_s = settings.mcp_rate_limit_burst, settings.mcp_rate_limit_per_s
+    return FailOpenRateLimiter(
+        shared=RedisRateLimiter(redis, burst, per_s, key_prefix="gw:rate:mcp"),
+        local=InMemoryRateLimiter(burst, per_s),
+    )
+
+
 def build_app(settings: Settings) -> FastAPI:
     tracer_provider = telemetry.install_tracer_provider() if settings.tracing_enabled else None
     upstream_client = build_upstream_client(settings)
@@ -270,7 +278,8 @@ def build_app(settings: Settings) -> FastAPI:
             ),
         ),
     )
-    mcp_app, mcp_sessions = build_mcp_app(build_mcp_server(tools, tool_admission), authenticator)
+    mcp_server = build_mcp_server(tools, build_mcp_rate_limiter(settings, redis), tool_admission)
+    mcp_app, mcp_sessions = build_mcp_app(mcp_server, authenticator)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:

@@ -53,10 +53,12 @@ async def test_refills_over_time(limiter_with: LimiterFactory) -> None:
 async def test_an_idle_bucket_never_holds_more_than_its_burst(
     limiter_with: LimiterFactory,
 ) -> None:
-    limiter, tenant = limiter_with(2, 50.0), uuid4()
+    # A slow refill: the three requests below must come within half a second of each other,
+    # which a busy machine still manages. At 50 per second a 20 ms pause hid the refusal.
+    limiter, tenant = limiter_with(2, 2.0), uuid4()
     await limiter.acquire(tenant)
 
-    await asyncio.sleep(0.2)  # ten tokens' worth of refill
+    await asyncio.sleep(1.5)  # three tokens' worth of refill; the bucket has room for one
 
     await limiter.acquire(tenant)
     await limiter.acquire(tenant)
@@ -79,3 +81,18 @@ async def test_concurrent_requests_never_exceed_the_burst(limiter_with: LimiterF
     )
 
     assert sum(result is None for result in results) == 5
+
+
+async def test_redis_buckets_with_different_names_do_not_share_slots(redis_url: str) -> None:
+    redis, tenant = build_redis(Settings(redis_url=redis_url)), uuid4()
+    try:
+        chat = RedisRateLimiter(redis, 1, 0.1)
+        tools = RedisRateLimiter(redis, 1, 0.1, key_prefix="gw:rate:mcp")
+        await chat.acquire(tenant)
+
+        await tools.acquire(tenant)
+
+        with pytest.raises(RateLimitedError):
+            await tools.acquire(tenant)
+    finally:
+        await redis.aclose()

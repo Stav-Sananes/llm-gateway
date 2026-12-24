@@ -6,10 +6,17 @@ from llm_gateway.config import Settings
 
 @pytest.mark.parametrize(
     "field",
-    ["rate_limit_burst", "rate_limit_per_s", "token_budget_per_day", "default_max_tokens"],
+    [
+        "rate_limit_burst",
+        "rate_limit_per_s",
+        "mcp_rate_limit_burst",
+        "mcp_rate_limit_per_s",
+        "token_budget_per_day",
+        "default_max_tokens",
+    ],
 )
 def test_limits_must_be_positive(field: str) -> None:
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match="greater than 0"):
         Settings.model_validate({field: 0})
 
 

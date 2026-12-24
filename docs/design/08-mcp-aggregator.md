@@ -47,12 +47,17 @@ GATEWAY_MCP_SERVERS='{"sql": "http://sql-mcp:8000/mcp", "fs": "http://fs-mcp:800
 GATEWAY_MCP_TIMEOUT_S=30
 GATEWAY_MCP_MAX_ARGUMENT_BYTES=65536
 GATEWAY_MCP_MAX_RESULT_BYTES=1048576
+GATEWAY_MCP_RATE_LIMIT_BURST=40       # per tenant: tools/list and tools/call together
+GATEWAY_MCP_RATE_LIMIT_PER_S=10       # refill, in requests per second
 GATEWAY_POLICY_FILE=/etc/gateway/policies.cedar   # unset: the packaged demo policies
 ```
 
+The MCP rate limit has its own bucket, apart from the chat limit (04), and like it falls back to a bucket per replica while Redis is down. It is checked before admission, the policy, the audit chain and the upstreams. A refused call is an `isError` result that says how many seconds to wait. A refused listing is a JSON-RPC error (`-32010`, with `data.retry_after_s`), because an empty list would mean "no tools".
+
 ## Known gaps (on purpose)
 
-- **No rate limit or budget on `/mcp` yet**; tool calls cost no tokens, but a tenant can still flood upstreams.
+- **Rate-limited requests aren't audited or counted.** Auditing them would let a flood write to the tenant's chain, one locked Postgres transaction each. They are answered with HTTP 200, so the HTTP metrics don't show them either; a counter is the missing piece.
+- **No budget on `/mcp`**: the limit counts requests, so a listing (one session per upstream) costs the same as a call. Other methods (`ping`, `initialize`) aren't limited, as they reach no upstream.
 - **The tool list is fetched per request** (one session per server); a cache with a short TTL would cut that.
 - **`tools/list` shows every tool**, including ones the tenant's policy would always deny; filtering needs policies that can be evaluated without arguments.
 - **The result cap applies after the result is received**: an upstream can still make the gateway hold a big response in memory once. A byte limit on the upstream HTTP stream would stop it earlier.

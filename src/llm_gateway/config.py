@@ -117,6 +117,10 @@ class Settings(BaseSettings):
     # Per tenant. The bucket holds `rate_limit_burst` requests and refills at the given rate.
     rate_limit_burst: int = Field(default=20, gt=0)
     rate_limit_per_s: float = Field(default=5.0, gt=0)
+    # The same for MCP: tools/list and tools/call requests, in a bucket of their own, so an
+    # agent's tool calls never use up its tenant's chat requests.
+    mcp_rate_limit_burst: int = Field(default=40, gt=0)
+    mcp_rate_limit_per_s: float = Field(default=10.0, gt=0)
     # Tokens (prompt + completion) per tenant per UTC day; None turns budgets off.
     token_budget_per_day: int | None = Field(default=1_000_000, gt=0)
     # Sent upstream as max_tokens when a request sets none, and reserved for the completion.

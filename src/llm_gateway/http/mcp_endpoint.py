@@ -9,8 +9,13 @@ group, so a client that disconnects never cancels its handler. A call held for a
 would then go on waiting, and run once approved, with nobody there for the result. The
 handler learns that its client has left from a ClientPresence, through a context
 variable: tasks inherit the context of the request that started them.
+
+A tenant's tools/list and tools/call requests share one rate limit, checked before anything
+else is done for them. A refused call is a tool result, which the model reads and can act
+on. A refused listing is a JSON-RPC error: an empty list would say there are no tools.
 """
 
+import math
 from collections.abc import Mapping
 from contextvars import ContextVar
 from typing import Any
@@ -19,6 +24,7 @@ import anyio
 from mcp import types
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from mcp.shared.exceptions import MCPError
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -27,20 +33,32 @@ from llm_gateway.approvals.hold import STAYS_WAITING, Waiter
 from llm_gateway.http.admission import Admission, AtCapacityError, LoopLag
 from llm_gateway.http.auth import tenant_for_header
 from llm_gateway.http.presenter import error_payload
+from llm_gateway.limits.ports import RateLimitedError, RateLimiter
 from llm_gateway.tenancy.auth import Authenticator, InvalidApiKeyError
 from llm_gateway.tenancy.model import Tenant
 from llm_gateway.tenancy.ports import TenantStoreUnavailableError
 from llm_gateway.tools.gateway import ToolGateway
 from llm_gateway.tools.model import ToolResult
 
+# Ours, from the range the MCP spec leaves to implementations (-32000 to -32019).
+RATE_LIMITED = -32010
 
-def build_mcp_server(tools: ToolGateway, admission: Admission | None = None) -> Server[Any]:
+
+def build_mcp_server(
+    tools: ToolGateway, limiter: RateLimiter, admission: Admission | None = None
+) -> Server[Any]:
     admission = admission or Admission(LoopLag())
 
     async def list_tools(
         ctx: Any, params: types.PaginatedRequestParams | None
     ) -> types.ListToolsResult:
-        _tenant_of(ctx)
+        refused = await _rate_limit_refusal(ctx, limiter)
+        if refused is not None:
+            if _is_lookup_for_a_call(ctx):
+                return types.ListToolsResult(tools=[])  # the call itself gives the refusal
+            raise MCPError(
+                RATE_LIMITED, _retry_message(refused), {"retry_after_s": _whole_seconds(refused)}
+            )
         specs = await tools.list_tools()
         return types.ListToolsResult(
             tools=[
@@ -55,6 +73,10 @@ def build_mcp_server(tools: ToolGateway, admission: Admission | None = None) -> 
 
     async def call_tool(ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
         tenant = _tenant_of(ctx)
+        # Before admission: a flood of refused calls must not hold places others need.
+        refused = await _rate_limit_refusal(ctx, limiter)
+        if refused is not None:
+            return _to_mcp(ToolResult.error(_retry_message(refused)))
         try:
             ticket = admission.admit()  # after auth: a client without a key holds nothing
         except AtCapacityError:
@@ -174,6 +196,37 @@ def _tenant_of(ctx: Any) -> Tenant:
     if not isinstance(tenant, Tenant):  # only reachable if the auth layer was bypassed
         raise PermissionError("unauthenticated MCP request")
     return tenant
+
+
+async def _rate_limit_refusal(ctx: Any, limiter: RateLimiter) -> RateLimitedError | None:
+    """Takes one slot per HTTP request, not per handler: for a 2026-07-28 tools/call the SDK
+    first runs our tools/list handler, and both must get the same answer."""
+    state = ctx.request.state
+    if not hasattr(state, "rate_limit_refusal"):
+        tenant = _tenant_of(ctx)
+        state.rate_limit_refusal = None
+        try:
+            await limiter.acquire(tenant.id)
+        except RateLimitedError as error:
+            state.rate_limit_refusal = error
+    refusal: RateLimitedError | None = state.rate_limit_refusal
+    return refusal
+
+
+def _is_lookup_for_a_call(ctx: Any) -> bool:
+    """Whether the SDK is listing tools to check a tools/call. It logs a traceback if that
+    listing fails, so a flood of refused calls would flood the log. The SDK has already
+    checked this header against the body."""
+    return bool(ctx.request.headers.get("mcp-method") == "tools/call")
+
+
+def _whole_seconds(refused: RateLimitedError) -> int:
+    return math.ceil(refused.retry_after_s)
+
+
+def _retry_message(refused: RateLimitedError) -> str:
+    seconds = _whole_seconds(refused)
+    return f"Rate limit reached. Retry in {seconds} second{'' if seconds == 1 else 's'}."
 
 
 def _to_mcp(result: ToolResult) -> types.CallToolResult:

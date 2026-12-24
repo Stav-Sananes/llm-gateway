@@ -403,3 +403,20 @@ def test_tool_calls_have_their_own_cap(
 
     assert busy.is_error and "at capacity" in text(busy)
     assert not after.is_error
+
+
+def test_a_rate_limited_call_reaches_neither_the_upstream_nor_the_audit_chain(
+    services: Settings,
+) -> None:
+    query = ("sql__query", {"sql": "SELECT * FROM analytics.orders"})
+    # The client lists the tools once, then calls: two slots, so the second call is refused.
+    limits = {"mcp_rate_limit_burst": 2, "mcp_rate_limit_per_s": 0.1}
+    with running_gateway(services, **limits) as gateway:
+        _, [allowed, refused] = mcp(gateway, query, query)
+
+    assert not allowed.is_error
+    assert refused.is_error and "Rate limit reached. Retry in" in text(refused)
+    assert len(gateway.sql.calls) == 1
+    payloads, verification = audit_trail(services)
+    assert verification.ok
+    assert [p["action"] for p in payloads] == ["tool.call.decided", "tool.call.completed"]
