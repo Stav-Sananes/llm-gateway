@@ -59,6 +59,13 @@ spec:
             - name: http
               containerPort: {{ .Values.gateway.port }}
           {{- include "llm-gateway.env" . | nindent 10 }}
+            {{- with include "llm-gateway.upstreamTokenSecretName" . }}
+            - name: GATEWAY_UPSTREAM_TOKEN_PRIVATE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: GATEWAY_UPSTREAM_TOKEN_PRIVATE_KEY
+            {{- end }}
           lifecycle:
             preStop:
               exec:

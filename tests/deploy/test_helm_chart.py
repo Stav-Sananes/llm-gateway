@@ -9,9 +9,15 @@ import subprocess
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import pytest
 import yaml
+
+from llm_gateway.config import Settings
+from llm_gateway.providers.upstream_jwt import JwtUpstreamTokenIssuer, JwtUpstreamTokenVerifier
+from llm_gateway.tenancy.model import Tenant
+from tests.unit.test_upstream_jwt import new_private_pem, public_pem
 
 ROOT = Path(__file__).resolve().parents[2]
 HELM_IMAGE = "alpine/helm:3.19.0"
@@ -318,7 +324,14 @@ def test_extra_environment_sources_reach_every_long_running_container(
 
 
 @pytest.mark.parametrize(
-    "key", ["PORT", "SHUTDOWN_TIMEOUT_S", "USAGE_WORKER_METRICS_PORT", "POLICY_FILE"]
+    "key",
+    [
+        "PORT",
+        "SHUTDOWN_TIMEOUT_S",
+        "USAGE_WORKER_METRICS_PORT",
+        "POLICY_FILE",
+        "UPSTREAM_TOKEN_PRIVATE_KEY",  # a ConfigMap is no place for a key
+    ],
 )
 def test_a_setting_the_chart_owns_is_refused_in_config(key: str) -> None:
     # Two GATEWAY_PORT keys would make the ConfigMap invalid, or silently drop one.
@@ -350,6 +363,7 @@ def assert_references_resolve(manifests: list[Manifest], existing: set[str]) -> 
     """Every name one object uses for another points at something that will exist: the
     API server takes dangling names, and the pod just never starts."""
     objects = {(m["kind"], m["metadata"]["name"]): m for m in manifests}
+    assert len(objects) == len(manifests), "two objects share a name: one would replace the other"
     hook_secrets = {
         m["metadata"]["name"]
         for m in manifests
@@ -404,8 +418,17 @@ def assert_references_resolve(manifests: list[Manifest], existing: set[str]) -> 
             },
             {"prod", "owner"},
         ),
+        ({"secrets": {"upstreamTokenPrivateKey": "pem"}}, set()),
+        ({"upstreamToken": {"existingSecret": "signing"}}, {"signing"}),
     ],
-    ids=["defaults", "ingress-and-policy", "existing-secret", "existing-migration-secret"],
+    ids=[
+        "defaults",
+        "ingress-and-policy",
+        "existing-secret",
+        "existing-migration-secret",
+        "signing-key",
+        "existing-signing-key",
+    ],
 )
 def test_every_reference_between_objects_resolves(
     render: Callable[..., list[Manifest]], extra: dict[str, Any], existing: set[str]
@@ -485,3 +508,104 @@ def test_a_failed_migration_is_not_restarted_in_place_and_cannot_run_forever(
 
     assert job["template"]["spec"]["restartPolicy"] == "Never"  # retried as a new pod
     assert 0 < job["activeDeadlineSeconds"] <= 600
+
+
+SIGNING_KEY = "GATEWAY_UPSTREAM_TOKEN_PRIVATE_KEY"
+PEM = new_private_pem()
+
+
+def environments(
+    manifests: list[Manifest], existing: dict[str, dict[str, str]] | None = None
+) -> dict[str, dict[str, str]]:
+    """What each container finds in its environment, worked out as Kubernetes does: envFrom
+    in order, then env, the last value winning. `existing`: Secrets the user manages."""
+    sources = {
+        m["metadata"]["name"]: m.get("stringData") or m.get("data") or {}
+        for m in manifests
+        if m["kind"] in ("Secret", "ConfigMap")
+    } | (existing or {})
+    found: dict[str, dict[str, str]] = {}
+    for spec in pod_specs(manifests).values():
+        for container in [*spec.get("initContainers", []), *spec["containers"]]:
+            env = found[container["name"]] = {}
+            for source in container.get("envFrom", []):
+                (reference,) = source.values()
+                env.update(sources[reference["name"]])
+            for variable in container.get("env", []):
+                if "valueFrom" in variable:
+                    ref = variable["valueFrom"]["secretKeyRef"]
+                    env[variable["name"]] = sources[ref["name"]][ref["key"]]
+                else:
+                    env[variable["name"]] = variable["value"]
+    return found
+
+
+@pytest.mark.parametrize(
+    ("extra", "existing"),
+    [
+        ({"secrets": {"upstreamTokenPrivateKey": PEM}}, {}),
+        ({"existingSecret": "prod", "secrets": {"upstreamTokenPrivateKey": PEM}}, {"prod": {}}),
+        ({"upstreamToken": {"existingSecret": "signing"}}, {"signing": {SIGNING_KEY: PEM}}),
+        # Where the chart used to tell people to put it.
+        ({"existingSecret": "prod"}, {"prod": {SIGNING_KEY: PEM}}),
+        ({"extraEnvFrom": [{"secretRef": {"name": "more"}}]}, {"more": {SIGNING_KEY: PEM}}),
+    ],
+    ids=["value", "value-next-to-existing", "existing", "in-the-shared-secret", "in-extra-env"],
+)
+def test_only_the_gateway_container_gets_the_signing_key(
+    render: Callable[..., list[Manifest]],
+    extra: dict[str, Any],
+    existing: dict[str, dict[str, str]],
+) -> None:
+    shared = {"GATEWAY_DATABASE_URL": "postgresql+asyncpg://db/gateway"}
+    existing = {name: shared | data for name, data in existing.items()}
+
+    found = environments(render(**extra), existing)
+
+    assert set(found) == {"gateway", "usage-worker", "migrate"}
+    assert {name for name, env in found.items() if PEM in env.values()} == {"gateway"}
+    assert found["gateway"][SIGNING_KEY] == PEM
+
+
+def test_a_signing_key_in_the_values_signs_tokens_under_the_configured_issuer(
+    render: Callable[..., list[Manifest]],
+) -> None:
+    manifests = render(
+        secrets={"upstreamTokenPrivateKey": PEM}, config={"UPSTREAM_TOKEN_ISSUER": "staging"}
+    )
+    env = environments(manifests)["gateway"]
+    acme, server = Tenant(UUID(int=1), "acme"), "http://sql/mcp"
+
+    issuer = JwtUpstreamTokenIssuer(env["GATEWAY_UPSTREAM_TOKEN_ISSUER"], env[SIGNING_KEY])
+
+    verifier = JwtUpstreamTokenVerifier("staging", server, [public_pem(PEM)])
+    assert verifier.verify(issuer.issue(acme, server)).tenant == acme
+
+
+def test_without_a_signing_key_every_container_starts_and_none_has_one(
+    render: Callable[..., list[Manifest]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifests = render()
+    found = environments(manifests)
+
+    assert SIGNING_KEY not in found["gateway"]
+    assert {m["metadata"]["name"] for m in manifests if m["kind"] == "Secret"} == {
+        f"{GATEWAY}-secrets",
+        MIGRATE,
+    }
+    for env in found.values():
+        with monkeypatch.context() as patch:
+            for name, value in env.items():
+                patch.setenv(name, value)
+            settings = Settings()
+        assert settings.upstream_token_private_key is None
+        # The chart's default says the same as the application's.
+        default = Settings.model_fields["upstream_token_issuer"].default
+        assert settings.upstream_token_issuer == default
+
+
+def test_an_upgrade_that_reuses_the_values_of_an_older_chart_still_renders(
+    render: Callable[..., list[Manifest]],
+) -> None:
+    # `helm upgrade --reuse-values` leaves out blocks that this version added.
+    assert SIGNING_KEY not in environments(render(upstreamToken=None))["gateway"]

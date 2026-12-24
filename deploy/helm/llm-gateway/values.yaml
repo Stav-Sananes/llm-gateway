@@ -14,9 +14,7 @@ imagePullSecrets: []
 # Connection strings and keys. Prefer existingSecret: a Secret you manage, with the keys
 # GATEWAY_DATABASE_URL, GATEWAY_REDIS_URL and, if used, GATEWAY_ANTHROPIC_API_KEY and
 # GATEWAY_QDRANT_API_KEY. When it is empty, the chart creates one from `secrets`.
-# GATEWAY_UPSTREAM_TOKEN_PRIVATE_KEY (PEM; how to make one: docs/design/08) goes in this Secret
-# too, or in one named under extraEnvFrom: `secrets` has no field for it. Without it, MCP
-# servers are not told the tenant. Set UPSTREAM_TOKEN_ISSUER under `config`.
+# The key that signs upstream tokens has a Secret of its own: see upstreamToken.
 # Pods don't restart when a Secret changes: after rotating a password or a key, run
 #   kubectl rollout restart deployment -l app.kubernetes.io/instance=<release>
 existingSecret: ""
@@ -28,6 +26,18 @@ secrets:
   redisUrl: ""
   anthropicApiKey: ""
   qdrantApiKey: ""
+  # PEM text, e.g. --set-file secrets.upstreamTokenPrivateKey=gateway-key.pem. It goes into a
+  # Secret of its own, also when existingSecret is set. See upstreamToken.
+  upstreamTokenPrivateKey: ""
+
+# The key that signs the token telling each MCP server the tenant (how to make one:
+# docs/design/08). Whoever holds it can speak for every tenant, so only the gateway container
+# gets it. Without a key, MCP servers are not told the tenant.
+upstreamToken:
+  # A Secret you manage, with the key GATEWAY_UPSTREAM_TOKEN_PRIVATE_KEY. Not the one in the
+  # top-level existingSecret: the usage worker loads all of that one. Empty: the chart creates
+  # one from secrets.upstreamTokenPrivateKey, if set.
+  existingSecret: ""
 
 # Plain settings, passed to every container as GATEWAY_<KEY> environment variables. Keys are
 # Settings fields in upper case. JSON settings (ROUTES, MCP_SERVERS) are strings, e.g.
@@ -37,6 +47,8 @@ config:
   UPSTREAM_BASE_URL: http://ollama:11434/v1
   TRACING_ENABLED: "false"
   CACHE_ENABLED: "false"
+  # Who signs upstream tokens (their `iss`). A different name, and key, per environment.
+  UPSTREAM_TOKEN_ISSUER: llm-gateway
 
 # Extra environment variables, e.g. OTEL_EXPORTER_OTLP_ENDPOINT.
 extraEnv: []

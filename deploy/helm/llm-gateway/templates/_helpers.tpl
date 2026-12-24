@@ -32,6 +32,15 @@ app.kubernetes.io/component: {{ .component }}
 {{- .Values.existingSecret | default (printf "%s-secrets" (include "llm-gateway.fullname" .)) -}}
 {{- end -}}
 
+{{/* The Secret with the key that signs upstream tokens. Empty: there is no key. */}}
+{{- define "llm-gateway.upstreamTokenSecretName" -}}
+{{- if (.Values.upstreamToken).existingSecret -}}
+{{- (.Values.upstreamToken).existingSecret -}}
+{{- else if .Values.secrets.upstreamTokenPrivateKey -}}
+{{- printf "%s-upstream-token" (include "llm-gateway.fullname" .) -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "llm-gateway.serviceAccountName" -}}
 {{- if .Values.serviceAccount.create -}}
 {{- .Values.serviceAccount.name | default (include "llm-gateway.fullname" .) -}}

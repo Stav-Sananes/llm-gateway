@@ -73,6 +73,8 @@ openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out gateway-key.
 openssl pkey -in gateway-key.pem -pubout -out gateway-key.pub.pem
 ```
 
+In the Helm chart, the key comes from `upstreamToken.existingSecret` or `secrets.upstreamTokenPrivateKey`, and only the gateway container gets it. The issuer is `config.UPSTREAM_TOKEN_ISSUER`.
+
 Whoever holds the private key can speak for every tenant. Each server checks tokens with the public key, the issuer, and its own URL, which must match `GATEWAY_MCP_SERVERS` to the letter. With a key set, those URLs may not hold a user name or password: the HTTP client would send that in the `Authorization` header in place of the token.
 
 Keep `GATEWAY_MCP_TIMEOUT_S` under 60. One operation is several requests with the same token, and a server refuses any that arrive after the token expired (60 s, plus 5 s for clocks that disagree). A tool call that was accepted in time can run longer. If the token expires during the setup, the client hears "not sent". If it expires just before the call itself, the server refuses the call, but the client hears "may have run".

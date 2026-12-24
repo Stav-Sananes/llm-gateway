@@ -9,6 +9,9 @@ data:
   {{- if has $key (list "PORT" "SHUTDOWN_TIMEOUT_S" "USAGE_WORKER_METRICS_PORT" "POLICY_FILE") }}
   {{- fail (printf "config.%s is set by the chart: use gateway.port, gateway.shutdownTimeoutSeconds, usageWorker.metricsPort or policy" $key) }}
   {{- end }}
+  {{- if eq $key "UPSTREAM_TOKEN_PRIVATE_KEY" }}
+  {{- fail "config.UPSTREAM_TOKEN_PRIVATE_KEY is set by the chart: use upstreamToken.existingSecret or secrets.upstreamTokenPrivateKey, because a ConfigMap is not secret" }}
+  {{- end }}
   GATEWAY_{{ $key }}: {{ $value | toString | quote }}
   {{- end }}
   GATEWAY_PORT: {{ .Values.gateway.port | quote }}
