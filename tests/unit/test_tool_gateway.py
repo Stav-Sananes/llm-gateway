@@ -72,7 +72,7 @@ class FakeUpstreams:
         self.within_s: list[float] = []
         self.listed_within_s: list[float] = []
         self.listing_takes_s = 0.0
-        self._result = result
+        self.result = result
         self._failure = failure
         self._servers = servers
 
@@ -105,7 +105,7 @@ class FakeUpstreams:
         self.within_s.append(within_s)
         if self._failure is not None:
             raise self._failure
-        return self._result
+        return self.result
 
 
 class FixedPolicy:
@@ -236,7 +236,7 @@ async def test_a_call_that_ran_returns_its_result_even_if_the_outcome_cannot_be_
 
 
 async def test_an_upstream_error_result_is_passed_on_and_audited_as_an_error() -> None:
-    failed = ToolResult.error("no such table")
+    failed = ToolResult(({"type": "text", "text": "no such table"},), is_error=True)
     gateway, _, store = a_gateway(FixedPolicy(Decision.ALLOW), FakeUpstreams(result=failed))
 
     result = await gateway.call(ACME, "sql__query", {"sql": "SELECT 1"})

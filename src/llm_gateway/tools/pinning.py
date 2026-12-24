@@ -14,11 +14,10 @@ from enum import StrEnum
 from typing import Any, Protocol
 
 from llm_gateway.tools.model import ToolSpec
+from llm_gateway.tools.text_rules import fault_in_name, fault_in_text, texts_in
 
 TRUSTED_ON_FIRST_SIGHT = "first-sight"  # approved_by when no human looked at it
 
-# The name is an index key in the store, and a person must be able to read it.
-_MAX_NAME_CHARS = 256
 # Real definitions are a few KB. An upstream must not choose how much we store.
 _MAX_DEFINITION_BYTES = 256 * 1024
 # Over all time: above what one listing can hold, so that tools can be renamed.
@@ -31,7 +30,8 @@ type ToolKey = tuple[str, str]  # server, tool
 
 
 class UnpinnableDefinitionError(ValueError):
-    """The definition can't be fingerprinted reliably or stored: treat it as unapproved."""
+    """The definition can't be fingerprinted reliably, or breaks a rule for names and texts:
+    treat it as unapproved. The message never quotes the server."""
 
 
 @dataclass(frozen=True)
@@ -66,8 +66,8 @@ class ToolDefinition:
 
 def definition_of(spec: ToolSpec) -> ToolDefinition:
     """Raises UnpinnableDefinitionError."""
-    if not spec.name.isprintable() or not 0 < len(spec.name) <= _MAX_NAME_CHARS:
-        raise UnpinnableDefinitionError(f"unusable tool name {spec.name[:_MAX_NAME_CHARS]!r}")
+    if fault := fault_in_name(spec.name, spec.qualified_name):
+        raise UnpinnableDefinitionError(fault)
     canonical = _exact_json(
         {
             "name": spec.name,
@@ -78,7 +78,17 @@ def definition_of(spec: ToolSpec) -> ToolDefinition:
     )
     if len(canonical) > _MAX_DEFINITION_BYTES:
         raise UnpinnableDefinitionError(f"the definition is {len(canonical)} bytes")
+    _check_texts(spec)
     return ToolDefinition(spec.server, spec.name, canonical)
+
+
+def _check_texts(spec: ToolSpec) -> None:
+    """The texts that clients get. The annotations are not passed on."""
+    if fault := fault_in_text(spec.description or ""):
+        raise UnpinnableDefinitionError(f"the description {fault}")
+    for text in texts_in(dict(spec.input_schema)):
+        if fault := fault_in_text(text):
+            raise UnpinnableDefinitionError(f"the input schema {fault}")
 
 
 def _exact_json(document: dict[str, Any]) -> str:

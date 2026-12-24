@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 import pytest
 
 from llm_gateway.tools.model import ToolSpec
-from llm_gateway.tools.pinning import ToolPin, definition_of
+from llm_gateway.tools.pinning import ToolDefinition, ToolPin, definition_of
 from llm_gateway.tools_cli import _difference, _shown_name
 
 
@@ -17,7 +17,9 @@ def test_a_tools_name_shows_look_alike_letters_and_cannot_forge_a_line() -> None
 def test_the_command_to_copy_is_one_harmless_command_whatever_the_server_named_its_tool(
     tool: str,
 ) -> None:
-    waiting = definition_of(ToolSpec("fs", tool, "Read a file.", {"type": "object"}))
+    # Such names are refused now, but an older release may have stored one.
+    canonical = definition_of(ToolSpec("fs", "read", "Read a file.", {})).canonical
+    waiting = ToolDefinition("fs", tool, canonical)
     pin = ToolPin("fs", tool, pending=waiting, pending_seen_at=datetime.now(UTC))
     name = _shown_name(pin)
 

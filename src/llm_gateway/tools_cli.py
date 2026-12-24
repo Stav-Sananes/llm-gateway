@@ -34,7 +34,11 @@ _CONTINUED = "    ... "  # starts each folded line, so that no server text start
 def add_commands(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
     tools = commands.add_parser("tools", help="review the tool definitions of MCP servers")
     actions = tools.add_subparsers(dest="action", required=True)
-    actions.add_parser("list", help="new and changed tools that wait for review, oldest first")
+    actions.add_parser(
+        "list",
+        help="new and changed tools that wait for review, oldest first. A tool that breaks the "
+        "rules for names and texts can't be approved and isn't here: see the gateway's log",
+    )
     diff = actions.add_parser("diff", help="the approved definition against the one that waits")
     diff.add_argument("tool", help="as `list` shows it")
     approve = actions.add_parser("approve", help="let clients use the definition you have read")

@@ -33,7 +33,7 @@ from llm_gateway.tools.ports import UpstreamServers
 
 logger = logging.getLogger(__name__)
 
-_SHOWN_NAME_CHARS = 60  # an argument's name is client input of any length
+_SHOWN_NAME_CHARS = 60  # whoever chose the name also chose its length
 
 PINS_UNAVAILABLE = "The approved tool definitions can't be read right now."
 
@@ -75,7 +75,7 @@ class DefinitionCheck:
     async def approved_tools(self, tenant: Tenant) -> Sequence[ToolSpec]:
         """Raises PinsUnavailableError: an empty list would say that there are no tools."""
         specs = await self._upstreams.list_tools(tenant)
-        definitions = _definitions(specs)
+        definitions, _ = _definitions(specs)
         pins = await self._observe(tenant, definitions)
         return [spec for spec in specs if _approved(definitions.get(_key(spec)), pins)]
 
@@ -91,7 +91,10 @@ class DefinitionCheck:
         specs = [spec for spec in offered if spec.name == call.tool]
         if not specs:
             return CheckedTool(refusal=unavailable(call, f"{call.server} offers no such tool"))
-        definitions = _definitions(specs)
+        definitions, refused = _definitions(specs)
+        if refused:
+            return CheckedTool(refusal=_refused_definition(call, refused[_key(specs[0])]))
+        definition = definitions[_key(specs[0])]
         try:
             pins = await self._observe(tenant, definitions)
         except PinsUnavailableError as error:
@@ -99,10 +102,8 @@ class DefinitionCheck:
             return CheckedTool(
                 refusal=Refusal(f"approved definitions unavailable: {error}", message)
             )
-        definition = definitions.get((call.server, call.tool))
-        if definition is None or not _approved(definition, pins):
-            fingerprint = definition.fingerprint if definition else None
-            return CheckedTool(fingerprint, refusal=_waiting_for_review(call))
+        if not _approved(definition, pins):
+            return CheckedTool(definition.fingerprint, refusal=_waiting_for_review(call))
         # From here on `definition` is the approved one, to the letter.
         return CheckedTool(
             definition.fingerprint,
@@ -160,6 +161,14 @@ def _waiting_for_review(call: ToolCall) -> Refusal:
     )
 
 
+def _refused_definition(call: ToolCall, reason: str) -> Refusal:
+    """Nobody can approve it, so "waiting for review" would send people looking in vain."""
+    return Refusal(
+        f"definition refused: {reason}",
+        f"{call.qualified_name} can't be used: {reason}. The call was not sent.",
+    )
+
+
 def _undeclared_arguments(call: ToolCall, approved: ToolDefinition) -> Refusal | None:
     declared = approved.argument_names
     undeclared = [name for name in call.arguments if name not in declared]
@@ -191,18 +200,21 @@ def _key(spec: ToolSpec) -> ToolKey:
     return spec.server, spec.name
 
 
-def _definitions(specs: Sequence[ToolSpec]) -> dict[ToolKey, ToolDefinition]:
-    """Leaves out each tool that has no single definition to approve; the others go on."""
+def _definitions(
+    specs: Sequence[ToolSpec],
+) -> tuple[dict[ToolKey, ToolDefinition], dict[ToolKey, str]]:
+    """What can be approved, and why each other tool is refused; one doesn't stop the others."""
     offered = Counter(_key(spec) for spec in specs)
-    definitions = {}
+    definitions, refused = {}, {}
     for spec in specs:
         try:
             if offered[_key(spec)] > 1:
-                raise UnpinnableDefinitionError(f"{spec.name[:200]!r} is offered more than once")
+                raise UnpinnableDefinitionError("the server offers this name more than once")
             definitions[_key(spec)] = definition_of(spec)
         except UnpinnableDefinitionError as error:
-            logger.warning("a tool of %s is held: %s", spec.server, error)
-    return definitions
+            refused[_key(spec)] = str(error)
+            logger.warning("tool %s of %s is refused: %s", _quoted(spec.name), spec.server, error)
+    return definitions, refused
 
 
 def _approved(definition: ToolDefinition | None, pins: Mapping[ToolKey, ToolPin]) -> bool:

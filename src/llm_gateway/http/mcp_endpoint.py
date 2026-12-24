@@ -55,6 +55,12 @@ RATE_LIMITED = -32010
 DEFINITIONS_UNAVAILABLE = -32011
 AT_CAPACITY = -32012
 
+# Metadata keys with this prefix are the gateway's: a server's are removed. A result whose own
+# `_meta` has the origin "gateway" was written by the gateway alone. It doesn't mean that the
+# call never ran: the text says what is known about that.
+_OUR_META = "io.github.stav-sananes.llm-gateway/"
+ORIGIN_KEY = f"{_OUR_META}origin"
+
 
 def build_mcp_server(
     tools: ToolGateway, limiter: RateLimiter, shares: TenantShares | None = None
@@ -293,4 +299,15 @@ def _to_mcp(result: ToolResult) -> types.CallToolResult:
         "is_error": result.is_error,
         "structured_content": result.structured_content,
     }
-    return types.CallToolResult.model_validate(body)
+    answer = types.CallToolResult.model_validate(body)
+    for block in answer.content:
+        block.meta = _without_ours(block.meta)
+        if isinstance(block, types.EmbeddedResource):
+            block.resource.meta = _without_ours(block.resource.meta)
+    answer.meta = {ORIGIN_KEY: "gateway"} if result.from_gateway else None
+    return answer
+
+
+def _without_ours(meta: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    theirs = {key: value for key, value in (meta or {}).items() if not key.startswith(_OUR_META)}
+    return theirs or None

@@ -34,10 +34,12 @@ class ToolResult:
     # it. Never for the client: check_result() takes it off. Not in repr(), so not in a log,
     # and not part of what the server said, so two equal answers stay equal.
     sent_token: str | None = field(default=None, repr=False, compare=False)
+    from_gateway: bool = False  # no part of it was written by a server: only `error` says so
 
     @classmethod
     def error(cls, message: str) -> "ToolResult":
-        return cls(content=({"type": "text", "text": message},), is_error=True)
+        """The gateway's own answer. Not for a server's error, which could then pose as ours."""
+        return cls(({"type": "text", "text": message},), is_error=True, from_gateway=True)
 
 
 class UnknownToolError(Exception):
