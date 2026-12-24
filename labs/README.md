@@ -18,6 +18,6 @@ Every record has a **canary**: a fake secret that proves you read it.
 2. [Mission 2](mission-2.md): find them all, with a short Python script.
 
 Stuck for 10 minutes? Open one hint, then try again.
-Don't read `harness/demo_mcp/` or its tests first. They give the answer away.
+Don't read `harness/demo_mcp/`, its tests or design note 16 first. They give the answer away.
 
 If something breaks, look in `labs/.state/start.log`.

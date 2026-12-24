@@ -13,7 +13,7 @@ Every request belongs to a tenant. The gateway enforces rate limits and token bu
 
 ## 2. Why build it when LiteLLM exists
 
-In production I would use LiteLLM or agentgateway. They already do model routing and per-tool MCP permissions. I built this project to own the hard parts, and it goes past them in three places:
+In production I would use LiteLLM, agentgateway or ToolHive. They already do model routing and per-tool MCP permissions. ToolHive has argument rules in Cedar too, and agentgateway has them as guardrails, so none of this is a first. I built this project to own the hard parts, above all these three:
 
 1. **Argument-level policy as code.** Rules look at the *arguments* of a tool call, not only the tool's name: `sql.query` is allowed only for `SELECT` on allowed schemas, `fs.write` only under `/sandbox`. Policies are Cedar and are evaluated in-process.
 2. **A tamper-evident audit log.** Each tenant has a hash chain: `hash_n = H(hash_{n-1} || canonical(event_n))`. A `verify` command finds any edited or deleted row.

@@ -9,11 +9,40 @@ A self-hostable gateway that puts per-tenant governance in front of LLMs and MCP
 
 ## Why not LiteLLM?
 
-In production, LiteLLM or agentgateway is the right default. This project goes deeper on governing MCP tool calls:
+In production, use LiteLLM, agentgateway or ToolHive. They have more features, and a team behind them. Rules on a tool's arguments and tokens for the servers behind the gateway are not new either: [ToolHive](https://docs.stacklok.com/toolhive/concepts/cedar-policies) also writes such rules in Cedar, and [agentgateway](https://agentgateway.dev/docs/standalone/latest/documentation/mcp/guardrails/cel/) has them as guardrails.
 
-1. **Argument-level policy.** Rules check the tool's arguments, not only which tool is being called: `sql.query` is allowed for `SELECT` only, `fs.write` only under `/sandbox`. Policies are written in [Cedar](https://www.cedarpolicy.com/) and evaluated inside the gateway.
+This project is for learning how such a gateway works, by building one, attacking it, and fixing what breaks. What it does with MCP tool calls:
+
+1. **Policy on the arguments.** `sql.query` is allowed for `SELECT` only, `fs.write` only under `/sandbox`. Policies are written in [Cedar](https://www.cedarpolicy.com/) and evaluated inside the gateway.
 2. **A tamper-evident audit log.** Each tenant gets a hash chain, and `verify` detects any edited or deleted record.
-3. **Human approval.** A policy can hold a risky tool call until an admin approves it.
+3. **Human approval.** A policy can hold a risky tool call until an admin approves it. A new or changed tool waits for a person too.
+4. **The server is told who is calling.** Each call carries a short-lived signed token with the tenant in it.
+
+## Does it stop attacks?
+
+`uv run python -m harness.scorecard` plays ten attacks against the real gateway, each one twice: with every control on, and with only its own control off. If an attack fails both times, its row proves nothing and the command fails.
+
+| Attack | Every control on | Only its control off |
+|---|---|---|
+| Read another tenant's records | stopped | **works** ¹ |
+| Change a tool after it was approved | stopped | **works** |
+| Leak the gateway's token in a tool's description | stopped | **works** |
+| Send an argument the tool doesn't declare | stopped | **works** |
+| Run a held call after its key was revoked | stopped | **works** |
+| Run a call that its client cancelled | stopped | **works** |
+| Get a credential out in a tool's result | stopped | not tested ² |
+| Flood the gateway with a huge result | stopped | **works** |
+| Starve a quiet tenant with a busy one | stopped | **works** |
+| Read a forbidden table through a view | stopped | **works** ¹ |
+
+- **Honest calls wrongly refused:** 0 of 43.
+- **Added latency per tool call:** about 13 ms at p50 and 20 ms at p99, on one Apple M4 with everything on it.
+
+¹ This control is not in the gateway: the server has to use the token, and the database role has to be a narrow one. ² There is no way to switch it off without changing the product. Without the gateway, this attack works.
+
+**What this doesn't show.** These are our own attacks on our own gateway, not an independent benchmark, and no language model takes part. It says nothing about other attacks. Several weaknesses that we know of are still open. More in [design note 16](docs/design/16-tenant-safe-mcp.md).
+
+**Try it yourself:** [labs/](labs/README.md) starts a small billing service with two customers. You are one of them. Can you read the other one's invoices?
 
 ## Architecture
 
@@ -42,19 +71,6 @@ The domain core (routing, budgets, policy, audit) is written in a ports-and-adap
 | Delivery | Docker Compose, Helm (tested on kind), GitHub Actions |
 | Quality | pytest, testcontainers, k6, ruff, mypy `--strict` |
 
-## Roadmap
-
-- [ ] Walking skeleton: streaming pass-through to Ollama, traced, CI
-- [ ] API-key auth and tenants
-- [ ] Rate limits and token budgets (reserve, then settle)
-- [ ] Anthropic adapter, fallback, circuit breakers
-- [ ] MCP aggregator, Cedar policy, hash-chained audit
-- [ ] Usage worker and Grafana dashboard
-- [ ] Semantic cache
-- [ ] Mid-stream provider resume
-- [ ] Human-approval hold
-- [ ] Load tests (k6), chaos tests, Helm chart
-
 ## Quickstart
 
 ```bash
@@ -71,6 +87,8 @@ curl -N localhost:8080/v1/chat/completions \
 
 docker compose run --rm --no-deps gateway llm-gateway admin revoke-key <prefix>   # stops it at once
 ```
+
+For MCP, set `GATEWAY_MCP_SERVERS` on the gateway container, for example `{"fs": "http://my-server:8000/mcp"}`, and point an MCP client at `http://localhost:8080/mcp` with the same key. Clients see no tools until a person has approved them: `llm-gateway tools list`, then `tools diff` and `tools approve` ([design note 08](docs/design/08-mcp-aggregator.md)).
 
 Any OpenAI SDK works too: point `base_url` at `http://localhost:8080/v1` and pass the key as `api_key`.
 
