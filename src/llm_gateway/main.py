@@ -284,7 +284,10 @@ def build_app(settings: Settings) -> FastAPI:
     switches = AuditedSwitches(audit)
     tools = ToolGateway(
         HttpMcpUpstreams(
-            settings.mcp_servers, settings.mcp_timeout_s, build_upstream_tokens(settings)
+            settings.mcp_servers,
+            settings.mcp_timeout_s,
+            build_upstream_tokens(settings),
+            settings.mcp_max_result_bytes,
         ),
         policy,
         audit,

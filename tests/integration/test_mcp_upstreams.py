@@ -2,21 +2,26 @@
 
 import logging
 import time
-from collections.abc import Iterator
+import tracemalloc
+from collections.abc import AsyncIterator, Iterator
 from uuid import UUID
 
 import anyio
 import httpx
 import pytest
+from mcp.server.mcpserver import MCPServer
 from starlette.responses import JSONResponse, RedirectResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from harness.fake_mcp import (
+    FLOOD_BYTES,
     LATE_S,
+    Flood,
     McpCallLog,
     Trouble,
     create_fake_fs_server,
     create_fake_sql_server,
+    flooding_fs,
     slowed,
     troubled_fs,
 )
@@ -239,6 +244,102 @@ async def test_a_servers_schema_cannot_freeze_the_event_loop() -> None:
             tasks.cancel_scope.cancel()
 
     assert longest_pause < 0.5  # running the schema's pattern takes about 2 s
+
+
+# How much of an answer does the gateway take in?
+
+MIB = 1024 * 1024
+OVER_THE_LIMIT = "ResponseTooLargeError, response over 2162688 bytes"  # 2 x 1 MiB + 64 KiB
+OVER_THE_LIMIT_AS_EVENTS = "MCP error -32000, response over 2162688 bytes"
+FLOODS = [
+    pytest.param(Flood.CONTENT_LENGTH, OVER_THE_LIMIT, id="CONTENT_LENGTH"),
+    pytest.param(Flood.CHUNKED, OVER_THE_LIMIT, id="CHUNKED"),
+    pytest.param(Flood.ONE_EVENT, OVER_THE_LIMIT_AS_EVENTS, id="ONE_EVENT"),
+    pytest.param(Flood.MANY_EVENTS, OVER_THE_LIMIT_AS_EVENTS, id="MANY_EVENTS"),
+    pytest.param(Flood.GZIP, OVER_THE_LIMIT, id="GZIP"),
+    pytest.param(Flood.AFTER_THE_GZIP_END, OVER_THE_LIMIT, id="AFTER_THE_GZIP_END"),
+    pytest.param(
+        Flood.AFTER_THE_INNER_GZIP_END, "StackedEncodingsError", id="AFTER_THE_INNER_GZIP_END"
+    ),
+    pytest.param(
+        Flood.PAST_ITS_CONTENT_LENGTH, "MCP error -32700", id="PAST_ITS_CONTENT_LENGTH"
+    ),  # cut at the length it declared
+]
+
+
+@pytest.fixture
+async def small_memory(sql_url: str) -> AsyncIterator[None]:
+    """Fails the test if this process ever held a good part of a flood."""
+    # First an ordinary call, because the SDK loads much of itself on first use.
+    await HttpMcpUpstreams({"sql": sql_url}, 5).call(ACME, "sql", "query", {"sql": "SELECT 1"})
+    tracemalloc.start()
+    try:
+        yield
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < FLOOD_BYTES / 4, f"held {peak / MIB:.0f} MiB at once"
+
+
+@pytest.mark.usefixtures("small_memory")
+@pytest.mark.parametrize(("flood", "cause"), FLOODS)
+async def test_a_huge_answer_to_a_call_is_cut_off_and_the_call_may_have_run(
+    flood: Flood, cause: str
+) -> None:
+    with flooding_fs(flood, "tools/call") as fs, pytest.raises(OutcomeUnknownError) as raised:
+        await write(fs.url)
+
+    assert str(raised.value) == f"fs: {cause}"
+    assert fs.log.calls == RAN_ONCE
+    assert fs.flood_bytes_sent < FLOOD_BYTES / 4
+
+
+@pytest.mark.usefixtures("small_memory")
+@pytest.mark.parametrize("method", ["initialize", "tools/list"])
+@pytest.mark.parametrize(("flood", "cause"), FLOODS)
+async def test_a_server_with_a_huge_answer_is_left_out_of_the_list(
+    method: str, flood: Flood, cause: str, sql_url: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with flooding_fs(flood, method) as fs:
+        tools = await HttpMcpUpstreams({"fs": fs.url, "sql": sql_url}, 5).list_tools(ACME)
+
+    assert {spec.server for spec in tools} == {"sql"}
+    [left_out] = [r.getMessage() for r in caplog.records if r.name.startswith("llm_gateway")]
+    assert left_out == f"MCP server fs left out of the tool list: {cause}"
+
+
+async def test_a_huge_answer_before_the_call_means_it_was_not_sent() -> None:
+    with (
+        flooding_fs(Flood.CHUNKED, "initialize") as fs,
+        pytest.raises(UpstreamUnavailableError, match="response over 2162688 bytes"),
+    ):
+        await write(fs.url)
+
+    assert fs.log.calls == []
+
+
+@pytest.mark.parametrize("as_json", [True, False], ids=["json", "events"])
+@pytest.mark.parametrize(
+    ("text_bytes", "arrives"), [(1000, True), (1024, True), (40 * 1024, False)]
+)
+async def test_a_result_at_the_limit_arrives_even_when_the_server_sends_it_twice(
+    text_bytes: int, arrives: bool, as_json: bool
+) -> None:
+    server = MCPServer("fs")
+
+    @server.tool()
+    def read() -> str:
+        return "x" * text_bytes  # the SDK sends it as content and as structured content
+
+    app = server.streamable_http_app(stateless_http=True, json_response=as_json)
+    with serving(app) as url:
+        upstreams = HttpMcpUpstreams({"fs": f"{url}/mcp"}, 5, max_result_bytes=1024)
+        if arrives:
+            result = await upstreams.call(ACME, "fs", "read", {})
+            assert result.structured_content == {"result": "x" * text_bytes}
+        else:
+            with pytest.raises(OutcomeUnknownError, match="response over 67584 bytes"):
+                await upstreams.call(ACME, "fs", "read", {})
 
 
 # Which tenant is the request for? The server learns it from a signed token.

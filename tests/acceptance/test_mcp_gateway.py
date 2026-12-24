@@ -21,10 +21,12 @@ from pydantic import SecretStr
 from sqlalchemy import select
 
 from harness.fake_mcp import (
+    Flood,
     McpCallLog,
     Trouble,
     create_fake_fs_server,
     create_fake_sql_server,
+    flooding_fs,
     slowed,
     troubled_fs,
 )
@@ -335,6 +337,19 @@ def test_a_call_that_ran_is_never_recorded_or_reported_as_if_it_did_not(
     payloads, verification = audit_trail(services)
     assert verification.ok
     assert [p["action"] for p in payloads] == ["tool.call.decided", outcome]
+
+
+def test_the_configured_result_limit_decides_how_much_of_an_answer_is_read(
+    services: Settings,
+) -> None:
+    with (
+        flooding_fs(Flood.CHUNKED, "tools/call") as fs,
+        running_gateway(services, mcp_servers={"fs": fs.url}, mcp_max_result_bytes=1024) as gateway,
+    ):
+        response = write_a_file(gateway, gateway.api_key, "/sandbox/a")
+
+    told = response.json()["result"]["content"][0]["text"]
+    assert "may have run" in told and "response over 67584 bytes" in told  # 2 x 1 KiB + 64 KiB
 
 
 def held_until(settings: Settings, status: str) -> str:

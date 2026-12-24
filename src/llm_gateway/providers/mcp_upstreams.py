@@ -6,6 +6,8 @@ operation is bounded by one deadline. (A pooled session per server is a later op
 Each operation carries a new signed token that tells the server which tenant it is for. The
 token and the arguments are meant for the configured URL only, so redirects are refused.
 
+No response is read past a limit, whatever the server sends, so no server can fill our memory.
+
 A failed call is reported as never sent only when that is certain. Anything else may have run.
 """
 
@@ -21,11 +23,13 @@ from mcp import ClientSession, MCPError, types
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared._httpx_utils import create_mcp_http_client
 
+from llm_gateway.providers.response_limit import limit_body
 from llm_gateway.tenancy.model import Tenant
 from llm_gateway.tenancy.upstream_token import UpstreamTokenIssuer
 from llm_gateway.tools.model import (
     SEPARATOR,
     OutcomeUnknownError,
+    ToolLimits,
     ToolResult,
     ToolSpec,
     UnknownToolError,
@@ -36,6 +40,7 @@ from llm_gateway.tools.model import (
 logger = logging.getLogger(__name__)
 
 _MAX_CAUSE_CHARS = 200  # an MCP error code is the server's to choose
+_MAX_WRAPPING_BYTES = 64 * 1024  # what JSON-RPC, MCP and event-stream framing may add to a result
 
 
 class HttpMcpUpstreams:
@@ -44,6 +49,7 @@ class HttpMcpUpstreams:
         servers: Mapping[str, str],
         timeout_s: float,
         tokens: UpstreamTokenIssuer | None = None,  # None: servers aren't told the tenant
+        max_result_bytes: int = ToolLimits.max_result_bytes,
     ) -> None:
         if bad := [name for name in servers if not is_valid_server_name(name)]:
             raise ValueError(
@@ -58,6 +64,10 @@ class HttpMcpUpstreams:
         self._servers = dict(servers)
         self._timeout_s = timeout_s
         self._tokens = tokens
+        # Twice, because servers often send a result as content and again as structured content.
+        # So a result somewhat over its limit still arrives, and ToolGateway withholds it with
+        # its exact size on the audit chain.
+        self._max_response_bytes = 2 * max_result_bytes + _MAX_WRAPPING_BYTES
 
     async def list_tools(self, tenant: Tenant) -> Sequence[ToolSpec]:
         listed = await asyncio.gather(
@@ -75,7 +85,7 @@ class HttpMcpUpstreams:
         self, tenant: Tenant, server: str, tool: str, arguments: Mapping[str, Any]
     ) -> ToolResult:
         url = self._url(server)
-        delivery = _Delivery()
+        delivery = _Delivery(self._max_response_bytes)
         answer: types.CallToolResult | None = None
         try:
             with anyio.fail_after(self._timeout_s):
@@ -97,7 +107,7 @@ class HttpMcpUpstreams:
         )
 
     async def _tools_of(self, tenant: Tenant, server: str) -> list[ToolSpec]:
-        delivery = _Delivery()
+        delivery = _Delivery(self._max_response_bytes)
         try:
             with anyio.fail_after(self._timeout_s):
                 async with self._session(tenant, self._url(server), delivery) as session:
@@ -122,7 +132,9 @@ class HttpMcpUpstreams:
         timeout = httpx2.Timeout(self._timeout_s, connect=min(self._timeout_s, 2.0))
         async with (
             create_mcp_http_client(headers, timeout) as http_client,
-            streamable_http_client(url, http_client=http_client) as (read, write),
+            streamable_http_client(
+                url, http_client=http_client, max_sse_event_size=self._max_response_bytes
+            ) as (read, write),
             ClientSession(read, write, read_timeout_seconds=self._timeout_s) as session,
         ):
             http_client.event_hooks = {
@@ -154,10 +166,12 @@ class RedirectRefusedError(Exception):
 
 
 class _Delivery:
-    """Watches one session's HTTP traffic to learn how far its tool call got."""
+    """Watches one session's HTTP traffic: how far its tool call got, and how much comes back."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_response_bytes: int) -> None:
         self.may_have_begun = False
+        self._max_response_bytes = max_response_bytes
+        self._cut_off = False
         self._refused_with: int | None = None
 
     async def on_request(self, request: httpx2.Request) -> None:
@@ -167,8 +181,12 @@ class _Delivery:
     async def on_response(self, response: httpx2.Response) -> None:
         if response.has_redirect_location:
             raise RedirectRefusedError
+        limit_body(response, self._max_response_bytes, self._on_cut_off)
         if response.request.method == "POST" and response.status_code >= 400:
             self._refused_with = response.status_code
+
+    def _on_cut_off(self) -> None:
+        self._cut_off = True
 
     async def _on_call_progress(self, event: str, _: Mapping[str, Any]) -> None:
         # httpcore names each step. Only opening the connection is sure to come before the
@@ -182,6 +200,8 @@ class _Delivery:
         causes = list(dict.fromkeys(_name(leaf) for leaf in _leaves(error)))
         if self._refused_with is not None:
             causes.append(f"HTTP {self._refused_with}")
+        if self._cut_off:
+            causes.append(f"response over {self._max_response_bytes} bytes")
         return ", ".join(causes)[:_MAX_CAUSE_CHARS]
 
 
