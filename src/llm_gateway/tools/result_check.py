@@ -23,27 +23,46 @@ from llm_gateway.tools.model import ToolResult
 _OURS = "gateway token"  # the one sent with this call
 
 _WORD = r"[A-Za-z0-9_-]"
-_LINE_BREAK = r"(?:\s|\\+[nrt])"  # also as it is written inside JSON that is itself a string
-_BASE64 = r"[A-Za-z0-9+/=]"
+# As they are, and as they are escaped in JSON (PHP writes "\/", .NET writes "\u002B"), in JSON
+# that is itself a string, and in URLs.
+_SPACE = r"(?: |\+|%20)"
+_LINE_BREAK = r"(?:\s|\\++[nrt]|%0[AaDd])"
+_BASE64 = r"(?:[A-Za-z0-9+/=]|\\++(?:/|u00(?:2[BbFf]|3[Dd]))|%(?:2[BbFf]|3[Dd]))"
+# Before a line of a key: a line number, a quote mark. Only if a long line follows, because code
+# and documentation that name the first line of a key go on with ordinary words.
+_MARGIN = rf"[^-]{{0,20}}?(?={_BASE64}{{40}})"
+
+# What can stand right before a credential although it looks like a part of a word: the end of
+# an escape in a URL, in JSON or in code, or of a terminal color.
+_ESCAPES = (
+    r"\\[nrt]",
+    r"[%x][0-9A-Fa-f]{2}",
+    r"\\u[0-9A-Fa-f]{4}",
+    r"[\[;][0-9]m",
+    r"[\[;][0-9]{2}m",
+)
 
 
 def _starting_with(prefix: str, rest: str) -> re.Pattern[str]:
     """`prefix`, not in the middle of a word, then `rest`. The prefix comes first in the pattern
     because `re` skips quickly to a literal start, and slowly to a look-behind."""
-    return re.compile(rf"{prefix}(?:(?<!{_WORD}{prefix})|(?<=\\[nrt]{prefix})){rest}")
+    after_escape = "|".join(rf"(?<={escape}{prefix})" for escape in _ESCAPES)
+    return re.compile(rf"{prefix}(?:(?<!{_WORD}{prefix})|{after_escape}){rest}")
 
 
 _FORMATS = (
     # Needs key material after the first line, so that code which only names that line stays.
-    # The last line may be missing: a key that was cut off is replaced as far as it goes.
+    # The last line may be missing: a key that was cut off is replaced as far as it goes. If it is
+    # there, everything up to it goes, also what we can't read. No "-" can come in between.
     (
         "private key",
         re.compile(
-            r"-----BEGIN (?:[A-Z0-9]{1,12} ){0,2}PRIVATE KEY(?: BLOCK)?-----"
+            rf"-----BEGIN{_SPACE}(?:[A-Z0-9]{{1,12}}{_SPACE}){{0,2}}PRIVATE{_SPACE}KEY"
+            rf"(?:{_SPACE}BLOCK)?-----"
             rf"(?:{_LINE_BREAK}*+[A-Za-z-]{{2,20}}+:[^\r\n\\]{{0,100}}+){{0,4}}+"  # Proc-Type: …
-            rf"(?:{_LINE_BREAK}*+{_BASE64}{{16,}}+)++"
-            rf"(?:(?:{_LINE_BREAK}*+{_BASE64}{{1,15}}+){{0,2}}+{_LINE_BREAK}*+"
-            r"-----END [A-Z0-9 ]{0,30}PRIVATE KEY(?: BLOCK)?-----)?"
+            rf"(?:(?:{_LINE_BREAK}*+|{_MARGIN}){_BASE64}{{16,}}+)++"
+            rf"(?:[^-]*+-----END{_SPACE}(?:[A-Z0-9]{{1,12}}{_SPACE}){{0,2}}PRIVATE{_SPACE}KEY"
+            rf"(?:{_SPACE}BLOCK)?-----)?"
         ),
     ),
     ("JWT", _starting_with("eyJ", rf"{_WORD}++\.eyJ{_WORD}++\.{_WORD}{{16,}}+")),

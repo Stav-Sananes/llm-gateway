@@ -131,9 +131,9 @@ A tool can return the headers of its own request, and with them the token that t
 | Kind | How it is found |
 |---|---|
 | `gateway token` | The gateway knows the token it sent with this call, so this is an exact match: anywhere in a text, also in JSON inside a string, URL-encoded (a JWT looks the same then), and in unbroken base64. |
-| `private key` | A PEM or PGP private key block, also one that is cut off, or inside a JSON string. |
+| `private key` | A PEM or PGP private key block, also one that is cut off, escaped as in JSON or a URL, or shown with line numbers or quote marks. |
 | `JWT` | Three parts, the first two starting with `eyJ`. Finds the gateway's other tokens too, for example the one for the definition check. |
-| `API key` | This gateway's own keys, and those of Anthropic, OpenAI, GitHub, GitLab, Slack, Stripe, npm and Google, by prefix and length. |
+| `API key` | This gateway's own keys, and those of Anthropic, OpenAI, GitHub, GitLab, Slack, Stripe, npm and Google, by prefix and length, also right after an escape such as `%3D` or `\u0022`. |
 
 - **What the client sees:** `[gateway token withheld by llm-gateway]` in place of the value. The rest stays as it was. In base64 the marker is in base64 too, so the data still decodes, and the marker shows after decoding.
 - **On the chain:** `replaced` in `tool.call.completed`, for example `[{"kind": "gateway token", "count": 2}]`, never the value. `[]` means that the check ran and found nothing. A result that is withheld as a whole has no `replaced`, because it was not searched.
@@ -142,7 +142,7 @@ A tool can return the headers of its own request, and with them the token that t
 - **Left out, because they hit too much ordinary text:** `Bearer …` and `password=…` (code and documentation), logins in URLs (example addresses), and AWS secret keys (any 40 base64 characters, which includes hashes). An AWS access key id alone is not a secret. The formats above had no false alarm in about 90 MB of source code, 13 MB of rows with hashes and UUIDs, and 700 MB of base64.
 - **Cost:** the search runs in a worker thread and in linear time. The worst 1 MiB result found (a quarter of a million empty lists) takes about 70 ms alone, and made a call in a running gateway about 200 ms slower. No single step holds up the event loop for more than about 16 ms.
 
-**What this can't stop.** It catches a tool that leaks by mistake. It does not detect prompt injection in a result. And it can't stop a server that wants to pass a secret on: reversed, in two halves, in hex or in base64 with line breaks, the token gets through. Such a server has the token anyway, and can use it or send it wherever it likes.
+**What this can't stop.** It catches a tool that leaks by mistake. It does not detect prompt injection in a result. And it can't stop a server that wants to pass a secret on: reversed, in two halves, in hex or in base64 with line breaks, the token gets through. Of a cut-off private key, a short last line can stay (up to 15 characters, or 39 behind a line number). Such a server has the token anyway, and can use it or send it wherever it likes.
 
 ## Configuration
 

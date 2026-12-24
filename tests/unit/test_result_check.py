@@ -8,7 +8,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
-from urllib.parse import quote, unquote
+from urllib.parse import quote, quote_plus, unquote
 from uuid import UUID
 
 import pytest
@@ -185,6 +185,58 @@ def test_a_private_key_is_replaced_as_a_whole(name: str) -> None:
     assert checked.replaced == {"private key": 1}
 
 
+# How other programs write "+", "/", "=" and line breaks. The first line has all of them early.
+MIXED = armored("RSA PRIVATE KEY", ["MII+a/b=" + "Qx/+" * 14, *LINES, "Ab/+" * 8])
+ESCAPED_KEYS = {
+    "json": MIXED.replace("\n", "\\n"),
+    "json-from-php": MIXED.replace("/", "\\/").replace("\n", "\\n"),
+    "json-from-dotnet": MIXED.replace("+", "\\u002B").replace("\n", "\\n"),
+    "json-in-json": MIXED.replace("/", "\\\\\\/").replace("\n", "\\\\n"),
+    "url": quote(MIXED, safe=""),
+    "form": quote_plus(MIXED),
+}
+# How tools show a file: with line numbers, as a quote, as a list of lines.
+SHOWN_KEYS = {
+    "numbered": MIXED.replace("\n", "\n    12\t"),
+    "numbered-in-json": MIXED.replace("\n", "\\n    12\\t"),
+    "quoted": MIXED.replace("\n", "\n> "),
+    "list": MIXED.replace("\n", '",\n    "'),
+}
+
+
+@pytest.mark.parametrize("key", [*ESCAPED_KEYS.values(), *SHOWN_KEYS.values()])
+def test_a_private_key_is_replaced_however_it_is_written(key: str) -> None:
+    assert cleaned_text(f"<{key}> after") == f"<{marker('private key')}> after"
+
+
+@pytest.mark.parametrize("key", [*ESCAPED_KEYS.values(), *SHOWN_KEYS.values()])
+def test_no_full_line_of_a_cut_off_private_key_is_left(key: str) -> None:
+    cut_off = key.rpartition("-----END")[0]
+
+    left = cleaned_text(cut_off).removeprefix(marker("private key"))
+
+    # At most the last line, if it is short and stands behind a line number or a quote mark.
+    assert len(left) < 60 and "Qx" not in left and LINES[0][:16] not in left
+
+
+def test_everything_up_to_the_last_line_of_a_private_key_goes() -> None:
+    key = MIXED.replace("Ab/+", "Ab/&#43;")  # not an escape that we read
+
+    assert cleaned_text(f"{key} after") == f"{marker('private key')} after"
+
+
+# The character right before the key belongs to an escape, and looks like part of a word.
+ESCAPES = ["key%3D", "a%20", "a%3d", "\\u0022", "\\u003D", "\\x22", "\x1b[1m", "\x1b[0;32m"]
+
+
+@pytest.mark.parametrize("escape", ESCAPES)
+@pytest.mark.parametrize("name", [*fake_keys(), "jwt"])
+def test_a_credential_right_after_an_escape_is_replaced(name: str, escape: str) -> None:
+    secret, kind = (OTHER_TOKEN, "JWT") if name == "jwt" else (fake_keys()[name], "API key")
+
+    assert cleaned_text(f"{escape}{secret} after") == f"{escape}{marker(kind)} after"
+
+
 def test_two_secret_keys_of_one_object_both_keep_their_values() -> None:
     first, second = fake_keys()["github"], fake_keys()["npm"]
     taken = marker("API key")
@@ -250,7 +302,15 @@ HOSTILE = {
     "key-starts-and-space": KEY_STARTS + "\n" * 5000,
     "key-headers": KEY_STARTS + "\nab:x" * 4 + "\n",
     "backslashes": KEY_STARTS + "\\" * 5000,
+    "key-with-escapes": KEY_STARTS + "\\/" * 5000,
+    "key-with-half-escapes": KEY_STARTS + "\\u00" * 5000,
+    "key-without-an-end": KEY_STARTS + "A" * 20 + "." * 5000,
+    "keys-without-an-end": KEY_STARTS + "A" * 20 + ".",
+    "keys-with-almost-a-line": KEY_STARTS + "." * 20 + "A" * 39 + ".",
+    "key-with-many-short-lines": KEY_STARTS + ("." * 20 + "A" * 40) * 50,
     "jwt-starts": "eyJ",
+    "jwt-starts-after-url-escapes": "%20eyJ",
+    "sk-after-json-escapes": "\\u0022sk-",
     "jwt-starts-after-escapes": "\\neyJa.",
     "sk": "sk-",
     "almost-the-token": TOKEN[:-1] + " ",
