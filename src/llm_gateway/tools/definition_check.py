@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from llm_gateway.limits.answer_room import AnswerRoom
 from llm_gateway.limits.turns import NoTurnError, TenantTurns
 from llm_gateway.policy.model import ToolCall
 from llm_gateway.tenancy.model import Tenant
@@ -64,10 +65,17 @@ class CheckedTool:
 
 
 class DefinitionCheck:
-    def __init__(self, upstreams: UpstreamServers, pins: PinStore, first_sight: FirstSight) -> None:
+    def __init__(
+        self,
+        upstreams: UpstreamServers,
+        pins: PinStore,
+        first_sight: FirstSight,
+        room: AnswerRoom | None = None,  # the one that `upstreams` reads into
+    ) -> None:
         self._upstreams = upstreams
         self._pins = pins
         self._first_sight = first_sight
+        self._room = room or AnswerRoom()
         # A new definition waits for a lock on its server, with a database connection in hand.
         # So one tenant only gets this many connections here.
         self._turns = TenantTurns(per_tenant=2)
@@ -82,6 +90,10 @@ class DefinitionCheck:
     async def check(self, tenant: Tenant, call: ToolCall, within_s: float) -> CheckedTool:
         """Fetch the tool's definition from its server now, and compare it with the approved one.
         Then compare the call's arguments with that definition."""
+        async with self._room.stay(tenant.id):  # a long list is gone before the tool runs
+            return await self._check(tenant, call, within_s)
+
+    async def _check(self, tenant: Tenant, call: ToolCall, within_s: float) -> CheckedTool:
         try:
             offered = await self._upstreams.tools_of(tenant, call.server, within_s)
         except UnknownToolError as error:

@@ -1,14 +1,19 @@
 """Runtime settings, read from GATEWAY_* environment variables."""
 
+import math
+
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from llm_gateway.limits.answer_room import MIB, largest_answer, memory_needed
 from llm_gateway.tools.pinning import FirstSight
 
 # Kept back from the MCP client's own timeout: auth, the audit writes and the network.
 ANSWER_MARGIN_S = 5.0
 # What a call approved at the very last moment still gets to reach its server and answer.
 MIN_HELD_CALL_S = 5.0
+# Rows with a few short values take about this many times their size once unpacked.
+_UNPACKED_PER_BYTE = 25
 
 
 class RouteTarget(BaseModel):
@@ -91,6 +96,11 @@ class Settings(BaseSettings):
     # results over the second limit are withheld from the client.
     mcp_max_argument_bytes: int = Field(default=64 * 1024, gt=0)
     mcp_max_result_bytes: int = Field(default=1024 * 1024, gt=0)
+    # What all answers of MCP servers together may add to the process, about. Large ones wait for
+    # room, and one that would take more than its part is cut off (see docs/design/13). Keep the
+    # container's memory limit at least 512 MiB above it. Raise both to raise mcp_max_result_bytes
+    # or max_concurrent_tool_calls.
+    mcp_answer_memory_mib: int = Field(default=512, gt=0)
     # How long the tenants' MCP clients wait for an answer (60 s in the TypeScript SDK). Every
     # tool call is answered 5 s before that, so one approved late gets less than mcp_timeout_s.
     # Raise it only if every client is configured to wait longer.
@@ -169,6 +179,27 @@ class Settings(BaseSettings):
                 f"GATEWAY_APPROVAL_TIMEOUT_S to {self.mcp_client_timeout_s - reserved:g} or less, "
                 "or, if every MCP client waits longer, GATEWAY_MCP_CLIENT_TIMEOUT_S to at least "
                 f"{self.approval_timeout_s + reserved:g}"
+            )
+        return self
+
+    @property
+    def mcp_largest_answer(self) -> int:
+        """In bytes, once unpacked."""
+        return largest_answer(self.mcp_answer_memory_mib * MIB, self.max_concurrent_tool_calls)
+
+    @model_validator(mode="after")
+    def _an_ordinary_result_fits_in_the_answer_memory(self) -> "Settings":
+        # Twice, because servers often send a result as content and as structured content.
+        needed = _UNPACKED_PER_BYTE * 2 * self.mcp_max_result_bytes
+        if self.mcp_largest_answer < needed:
+            calls = self.max_concurrent_tool_calls
+            enough = memory_needed(needed, calls)
+            raise ValueError(
+                f"GATEWAY_MCP_ANSWER_MEMORY_MIB={self.mcp_answer_memory_mib} is too little for "
+                f"results of {self.mcp_max_result_bytes} bytes and {calls} tool calls at once: set "
+                f"it to at least {math.ceil(enough / MIB)} and raise the container's memory limit "
+                "by as much, or lower GATEWAY_MCP_MAX_RESULT_BYTES or "
+                "GATEWAY_MAX_CONCURRENT_TOOL_CALLS"
             )
         return self
 

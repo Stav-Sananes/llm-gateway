@@ -127,13 +127,53 @@ One run each, on a busy laptop, so small differences mean nothing. All limits he
 | **The SQL parser stops after 200,000 steps** (`policy/facts.py`). Ordinary SQL of 64 KiB takes under 80,000. | Without it no order helps: the work in progress could last for hours, and a thread can't be stopped from outside. Steps, so that the same SQL always gets the same decision. | A time limit. A limit on nesting: it only covers the one shape we know. |
 | **Writes that wait for a lock of their own tenant wait before they take a connection.** Per tenant, at most 3 for the audit chain, 1 for holds and cancels and 2 for tool definitions, of 20. | They wait for each other anyway. Before, each did so with a connection in hand. With 2 for the audit chain, a tenant wrote a third less at 5 ms from the database. | A larger pool: it fills too. A pool per tenant. |
 
-Waiting for a turn ends after 5 seconds, or at once when 128 of the same tenant already wait. A tenant with nothing running or waiting is forgotten. `gateway_requests_shed_total` counts refusals by kind: `tenant_share`, `held_call`, `policy`, next to `chat` and `tool_call`. It never names the tenant, so the number of series stays fixed.
+Waiting for a turn ends after 5 seconds, or at once when 128 of the same tenant already wait. A tenant with nothing running or waiting is forgotten. `gateway_requests_shed_total` counts refusals by kind: `tenant_share`, `held_call`, `policy`, `large_answer`, next to `chat` and `tool_call`. It never names the tenant, so the number of series stays fixed.
+
+## Large answers share one amount of memory
+
+The limits on calls count calls, but a few bytes of JSON can become a hundred times as much in memory: the SDK's parser builds everything twice before the gateway sees it. So eight hostile answers could end a pod. Measured on Linux, in a container with the chart's 1 GiB, with answers of all tenants arriving at the same moment. The process has 228 MB before, and the numbers are what is added at the peak:
+
+| answers at once | before | after |
+|---|---|---|
+| 1 of the worst kind, 2.1 MB | +678 MB | +2 MB, refused |
+| 4 of them | killed | +10 MB, refused |
+| 8 of them | killed | +14 MB, refused |
+| 8 of 2.1 MB, a less dense kind | +787 MB | +14 MB, refused |
+| 40 of those | killed | +52 MB, refused |
+| 8 of the largest that are still unpacked, 0.9 MB | +320 MB | +203 MB |
+| 100 of those | killed | +312 MB |
+| 100 tool lists of that size | killed | +315 MB |
+| 63 such answers and 187 texts of 180 KB | killed | +418 MB |
+| 200 tiny ones (control) | +199 MB | +201 MB |
+
+The control shows that a running call costs about 1 MB whatever its answer. So the memory limit must leave 512 MiB next to `GATEWAY_MCP_ANSWER_MEMORY_MIB`: about 230 for the process and 256 for 256 calls.
+
+How long a quiet tenant's calls take (p50 / slowest, in ms) while others send one call after another, without a rate limit or lag shedding:
+
+| others | small answer, before | after |
+|---|---|---|
+| nobody | 38 / 59 | 38 / 47 |
+| 8 tenants, tiny answers (control) | 159 / 253 | 159 / 190 |
+| 8 tenants, 0.9 MB of dense JSON | 737 / 850 | 688 / 773 |
+| 8 tenants, 2.1 MB of dense JSON (now refused) | the gateway was killed | 208 / 360 |
+
+One run each on a busy laptop.
+
+| Decision | Why | Rejected alternative |
+|---|---|---|
+| **An answer's memory is estimated from its bytes while they arrive**: four times the bytes, plus a fixed amount per `{`, `[`, `,` and `:`. | Counting is cheap and needs no parser. The amounts come from measuring fifteen shapes of JSON, the parser's own copy included. | Counting bytes only: the same 2 MB took from 6 to 630 MB. Replacing the SDK's parser, which would save about two thirds: that patches the SDK, and changes what it accepts. |
+| **Up to 0.75 MiB, an answer goes straight through.** That is about 190 KB of text, or 28 KB of short rows. | Nearly all answers are smaller, and they never wait. 256 calls times 0.75 MiB is part of the total. | Making everyone queue. |
+| **Larger ones take one of three turns, one per tenant** (`limits/turns.py`, as for policy decisions). A tenant with many waits for itself: 40 answers of 60 KB at once took 1.3 s, before 1.0 s. | No second mechanism, and one tenant can't take all three. | Counting megabytes and handing out what is free: many half-read answers could each hold some and wait for more. |
+| **One turn per request, kept until the response is handed over, but not while a tool runs.** | The SDK keeps its copies until then. Whoever has the turn waits only for its own servers, for 5 s at most, so nothing waits in a circle. | Giving it back once the answer is read: the copies would add up behind it. |
+| **What is left after small answers sets the largest one**: (512 - 192) / 6 = 53 MiB. Unpacking takes three times what stays, for one at a time, and the two others are there up to one and a half times. | One setting, `GATEWAY_MCP_ANSWER_MEMORY_MIB`. If a result at its limit no longer fits, the gateway doesn't start and says how much is enough. | Settings for each part. |
 
 ## Known gaps
 
 - **A share limits one tenant, not a group.** Once nine greedy tenants have taken what they can, no place is left until calls end, and four tenants whose audit rows are all locked elsewhere can still hold most connections.
 - **Parsing SQL still slows the event loop.** When it runs more than 50 ms late, everyone is refused, whatever their share. That is the one refused call in the table. A worker process for the policy would end it.
-- **Shares count calls, not memory** (see 08).
+- **Unpacking a large answer still stops the event loop**, for about 0.1 s each. That is why the quiet tenant's small calls are still slow next to a storm of them (see the table above). They wait for the loop and never for room. A worker process for parsing would end it.
+- **The estimate of an answer's memory is measured, not exact.** It was fitted to the versions of the MCP SDK and Pydantic in `uv.lock`. Measure again after a large update of either.
+- **A tenant's audit write happens while its large answer holds room.** Three tenants whose audit rows are locked elsewhere can delay the large answers of others, until the wait for the database ends.
 - **A long wait for the tenant's own database lock isn't counted** in the metric. The log says "audit failed: NoTurnError".
 - **One laptop, everything on it.** The numbers compare the two paths with each other. They aren't capacity figures for production hardware, and single runs vary by more than the effects under study: one 200 rps run right after a stack restart came out four times worse than its repeats.
 - **One process.** More capacity comes from more replicas (Helm, step 10c). Rate limits and budgets are shared through Redis; admission, and each tenant's share of a replica, are per process.

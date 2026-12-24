@@ -2,9 +2,11 @@
 
 import logging
 import math
+import threading
 import time
 import tracemalloc
 from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
 from typing import Any
 from uuid import UUID
 
@@ -13,7 +15,7 @@ import httpx
 import pytest
 from mcp import types
 from mcp.server.lowlevel import Server
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from starlette.responses import JSONResponse, RedirectResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -29,6 +31,7 @@ from harness.fake_mcp import (
     slowed,
     troubled_fs,
 )
+from llm_gateway.limits.answer_room import MIB, SMALL_ANSWERS, AnswerRoom
 from llm_gateway.providers.mcp_upstreams import HttpMcpUpstreams
 from llm_gateway.tenancy.model import Tenant
 from llm_gateway.tools.model import (
@@ -305,7 +308,6 @@ async def test_a_servers_schema_cannot_freeze_the_event_loop() -> None:
 
 # How much of an answer does the gateway take in?
 
-MIB = 1024 * 1024
 OVER_THE_LIMIT = "ResponseTooLargeError, response over 2162688 bytes"  # 2 x 1 MiB + 64 KiB
 OVER_THE_LIMIT_AS_EVENTS = "MCP error -32000, response over 2162688 bytes"
 FLOODS = [
@@ -397,6 +399,208 @@ async def test_a_result_at_the_limit_arrives_even_when_the_server_sends_it_twice
         else:
             with pytest.raises(OutcomeUnknownError, match="response over 67584 bytes"):
                 await upstreams.call(ACME, "fs", "read", {})
+
+
+# Large answers wait for room in memory. The tool has run by then.
+
+
+class LargeAnswers:
+    """An MCP server with a large or a small answer, as the caller asks. `ran` counts calls."""
+
+    def __init__(self) -> None:
+        self.ran = 0
+        self.gate = threading.Event()
+        self._server = MCPServer("fs")
+        self._server.tool()(self.read)
+        self._server.tool()(self.talk)
+
+    async def read(self, size: int) -> list[int]:
+        self.ran += 1
+        return [0] * size
+
+    async def talk(self, ctx: Context) -> str:
+        """Says much on the way to a small answer, then goes silent for a while."""
+        await ctx.info("x" * 2 * SMALL_ANSWERS)
+        await anyio.to_thread.run_sync(self.gate.wait, 5)
+        return "done"
+
+    def app(self, *, as_json: bool = True) -> ASGIApp:
+        return self._server.streamable_http_app(stateless_http=True, json_response=as_json)
+
+
+GLOBEX = Tenant(UUID(int=2), "globex")
+MANY = 20_000  # numbers, sent twice: about 3 MiB once unpacked
+
+
+@asynccontextmanager
+async def no_room_for(tenant: Tenant, room: AnswerRoom) -> AsyncIterator[None]:
+    taken = anyio.Event()
+
+    async def another_request() -> None:
+        async with room.reading(tenant.id) as reading:
+            await reading.response().take_in(b"x" * (SMALL_ANSWERS + 1))
+            taken.set()
+            await anyio.sleep_forever()
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(another_request)
+        await taken.wait()
+        yield
+        tasks.cancel_scope.cancel()
+
+
+async def test_a_large_answer_without_room_may_have_run_and_a_small_one_needs_none() -> None:
+    server, room = LargeAnswers(), AnswerRoom(wait_s=0.1)
+    with serving(server.app()) as url:
+        upstreams = HttpMcpUpstreams({"fs": f"{url}/mcp"}, 5, room=room)
+        async with no_room_for(ACME, room):
+            with pytest.raises(OutcomeUnknownError) as raised:
+                await upstreams.call(ACME, "fs", "read", {"size": MANY})
+            small = await upstreams.call(ACME, "fs", "read", {"size": 3})
+            other_tenant = await upstreams.call(GLOBEX, "fs", "read", {"size": MANY})
+        later = await upstreams.call(ACME, "fs", "read", {"size": MANY})
+
+    assert str(raised.value) == (
+        "fs: AnswerRefusedError, no room for a large answer: no turn within 0.1 s"
+    )
+    assert server.ran == 4
+    assert small.structured_content == {"result": [0, 0, 0]}
+    assert other_tenant == later
+    assert room.tenants == 0
+
+
+async def test_waiting_for_room_ends_with_the_time_the_call_was_given() -> None:
+    server, room = LargeAnswers(), AnswerRoom(wait_s=60)
+    with serving(server.app()) as url:
+        upstreams = HttpMcpUpstreams({"fs": f"{url}/mcp"}, 30, room=room)
+        async with no_room_for(ACME, room):
+            started = time.monotonic()
+            with pytest.raises(OutcomeUnknownError, match="TimeoutError"):
+                await upstreams.call(ACME, "fs", "read", {"size": MANY}, within_s=1)
+            assert time.monotonic() - started < 4
+
+    assert room.tenants == 0
+
+
+async def test_an_answer_that_would_unpack_too_large_is_not_unpacked_and_may_have_run() -> None:
+    server = LargeAnswers()
+    with serving(server.app()) as url:
+        upstreams = HttpMcpUpstreams({"fs": f"{url}/mcp"}, 5, room=AnswerRoom(largest=MIB))
+        with pytest.raises(OutcomeUnknownError, match="answer over 1 MiB once unpacked"):
+            await upstreams.call(ACME, "fs", "read", {"size": MANY})
+
+    assert server.ran == 1
+
+
+def stalling_in(method: str, before: bytes = b"") -> ASGIApp:
+    """Sends the start of a large answer to `method`, then nothing. With an event `before` it,
+    the answer is an event stream."""
+    [app] = servers_with_long_lists(10)
+
+    async def asgi(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            return await app(scope, receive, send)
+        request = await receive()
+        if method.encode() not in request["body"]:
+
+            async def again() -> Message:
+                return request
+
+            return await app(scope, again, send)
+        media_type = b"text/event-stream" if before else b"application/json"
+        headers = [(b"content-type", media_type)]
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        for part in (before, b"data: " + b"x" * MIB):
+            await send({"type": "http.response.body", "body": part, "more_body": True})
+        await anyio.sleep(15)
+
+    return asgi
+
+
+@pytest.mark.parametrize("method", ["tools/call", "tools/list"])
+async def test_a_server_that_stalls_in_a_large_answer_does_not_keep_its_room(method: str) -> None:
+    room = AnswerRoom(read_within_s=0.2)
+    with serving(stalling_in(method)) as url:
+        upstreams = HttpMcpUpstreams({"fs": f"{url}/mcp"}, 12, room=room)
+        started = time.monotonic()
+        with pytest.raises((OutcomeUnknownError, UpstreamUnavailableError), match="TimeoutError"):
+            if method == "tools/call":
+                await upstreams.call(ACME, "fs", "read", {})
+            else:
+                await upstreams.tools_of(ACME, "fs")
+        assert time.monotonic() - started < 8
+
+    assert room.tenants == 0
+
+
+async def test_a_refused_event_stream_is_not_resumed() -> None:
+    note = '{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":1}}'
+    offer = f"id: 1\nretry: 60000\ndata: {note}\n\n".encode()  # to go on in a minute
+    with serving(stalling_in("tools/call", before=offer)) as url:
+        upstreams = HttpMcpUpstreams({"fs": f"{url}/mcp"}, 12, room=AnswerRoom(largest=MIB))
+        started = time.monotonic()
+        with pytest.raises(OutcomeUnknownError, match="answer over 1 MiB once unpacked"):
+            await upstreams.call(ACME, "fs", "read", {})
+
+    assert time.monotonic() - started < 8
+
+
+async def test_a_long_message_on_the_way_to_an_answer_keeps_no_room() -> None:
+    server, room = LargeAnswers(), AnswerRoom(read_within_s=1)
+    with serving(server.app(as_json=False)) as url:
+        upstreams = HttpMcpUpstreams({"fs": f"{url}/mcp"}, 10, room=room)
+        async with anyio.create_task_group() as tasks:
+            threading.Timer(2, server.gate.set).start()  # longer than an answer may take
+            tasks.start_soon(upstreams.call, ACME, "fs", "talk", {})
+            await anyio.sleep(1.5)
+            assert room.tenants == 0
+
+
+def servers_with_long_lists(*description_sizes: int) -> list[ASGIApp]:
+    apps: list[ASGIApp] = []
+    for size in description_sizes:
+        server = MCPServer("fs")
+        server.add_tool(lambda: "", name="read", description="x" * size)
+        apps.append(server.streamable_http_app(stateless_http=True, json_response=True))
+    return apps
+
+
+async def test_large_lists_of_several_servers_share_the_room_of_one_answer(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    a, b, c = servers_with_long_lists(200_000, 250_000, 10)
+    room = AnswerRoom(largest=3 * MIB // 2)
+    with serving(a) as url_a, serving(b) as url_b, serving(c) as url_c:
+        servers = {name: f"{url}/mcp" for name, url in (("a", url_a), ("b", url_b), ("c", url_c))}
+        tools = await HttpMcpUpstreams(servers, 5, room=room).list_tools(ACME)
+
+    assert [tool.server for tool in tools] == ["a", "c"]
+    assert "server b left out of the tool list: all lists together are too large" in caplog.text
+    assert room.tenants == 0
+
+
+async def test_a_large_list_without_room_leaves_its_server_out_or_stops_the_check(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    large, small = servers_with_long_lists(700_000, 10)
+    room = AnswerRoom(wait_s=0.1)
+    with serving(large) as large_url, serving(small) as small_url:
+        servers = {"large": f"{large_url}/mcp", "small": f"{small_url}/mcp"}
+        upstreams = HttpMcpUpstreams(servers, 5, room=room)
+        async with no_room_for(ACME, room):
+            tools = await upstreams.list_tools(ACME)
+            with pytest.raises(UpstreamUnavailableError, match="no room for a large answer"):
+                await upstreams.tools_of(ACME, "large")
+
+    assert [tool.server for tool in tools] == ["small"]
+    assert "server large left out of the tool list: AnswerRefusedError, no room" in caplog.text
+
+
+async def test_endless_empty_pages_of_a_list_are_limited_together() -> None:
+    with serving(paging_server(pages=1_000_000, per_page=0)) as url:
+        upstreams = HttpMcpUpstreams({"fs": f"{url}/mcp"}, 20, max_result_bytes=0)
+        with pytest.raises(UpstreamUnavailableError, match="response over 65536 bytes"):
+            await upstreams.tools_of(ACME, "fs")
 
 
 # Which tenant is the request for? The server learns it from a signed token.

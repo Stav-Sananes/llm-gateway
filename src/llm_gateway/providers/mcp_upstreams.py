@@ -6,16 +6,17 @@ operation is bounded by one deadline. (A pooled session per server is a later op
 Each operation carries a new signed token that tells the server which tenant it is for. The
 token and the arguments are meant for the configured URL only, so redirects are refused.
 
-No response is read past a limit, whatever the server sends, so no server can fill our memory.
+No operation reads past a limit, whatever the server sends, and a large answer waits for room in
+memory (limits/answer_room.py). So no server can fill it, and neither can many at once.
 
 A failed call is reported as never sent only when that is certain. Anything else may have run.
 """
 
-import asyncio
 import logging
 import math
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any
 
 import anyio
@@ -24,7 +25,8 @@ from mcp import ClientSession, MCPError, types
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared._httpx_utils import create_mcp_http_client
 
-from llm_gateway.providers.response_limit import limit_body
+from llm_gateway.limits.answer_room import AnswerRoom
+from llm_gateway.providers.response_limit import Intake, limit_body
 from llm_gateway.tenancy.model import Tenant
 from llm_gateway.tenancy.upstream_token import UpstreamTokenIssuer
 from llm_gateway.tools.model import (
@@ -52,6 +54,7 @@ class HttpMcpUpstreams:
         timeout_s: float,
         tokens: UpstreamTokenIssuer | None = None,  # None: servers aren't told the tenant
         max_result_bytes: int = ToolLimits.max_result_bytes,
+        room: AnswerRoom | None = None,
     ) -> None:
         if bad := [name for name in servers if not is_valid_server_name(name)]:
             raise ValueError(
@@ -70,18 +73,30 @@ class HttpMcpUpstreams:
         # So a result somewhat over its limit still arrives, and ToolGateway withholds it with
         # its exact size on the audit chain.
         self._max_response_bytes = 2 * max_result_bytes + _MAX_WRAPPING_BYTES
+        self._room = room or AnswerRoom()
 
     async def list_tools(self, tenant: Tenant) -> Sequence[ToolSpec]:
-        listed = await asyncio.gather(
-            *(self.tools_of(tenant, name) for name in self._servers), return_exceptions=True
-        )
-        tools: list[ToolSpec] = []
-        for name, result in zip(self._servers, listed, strict=True):
-            if isinstance(result, BaseException):
-                logger.warning("MCP server %s left out of the tool list: %s", name, result)
-                continue
-            tools.extend(result)
-        return tools
+        listed: dict[str, _ServersTools] = {}
+
+        async def list_one(name: str) -> None:
+            try:
+                listed[name] = await self._list_server(tenant, name, math.inf)
+            except Exception as error:
+                logger.warning("MCP server %s left out of the tool list: %s", name, error)
+            # All together get the room of one answer. The largest goes, so a server with a
+            # huge list can't push out the others.
+            while sum(server.unpacked for server in listed.values()) > self._room.largest:
+                largest = max(listed, key=lambda name: listed[name].unpacked)
+                del listed[largest]
+                logger.warning(
+                    "MCP server %s left out of the tool list: all lists together are too large",
+                    largest,
+                )
+
+        async with anyio.create_task_group() as tasks:
+            for name in self._servers:
+                tasks.start_soon(list_one, name)
+        return [spec for name in self._servers if name in listed for spec in listed[name].specs]
 
     async def call(
         self,
@@ -92,46 +107,47 @@ class HttpMcpUpstreams:
         within_s: float = math.inf,
     ) -> ToolResult:
         url = self._url(server)
-        delivery = _Delivery(self._max_response_bytes)
-        answer: types.CallToolResult | None = None
-        try:
-            with anyio.fail_after(min(self._timeout_s, within_s)):
-                async with self._session(tenant, url, delivery) as session:
-                    answer = await _call_tool(session, tool, arguments)
-        except Exception as error:
-            cause = f"{server}: {delivery.cause_of(error)}"
-            if answer is None:
-                if delivery.may_have_begun:
-                    raise OutcomeUnknownError(cause) from error
-                raise UpstreamUnavailableError(cause) from error
-            logger.warning("MCP server answered, then its session failed to close: %s", cause)
-        return ToolResult(
-            content=tuple(
-                block.model_dump(mode="json", exclude_none=True) for block in answer.content
-            ),
-            is_error=answer.is_error,
-            structured_content=answer.structured_content,
-            sent_token=delivery.sent_token,
-        )
+        answer: ToolResult | None = None
+        async with self._room.reading(tenant.id) as reading:
+            delivery = _Delivery(Intake(self._max_response_bytes, reading))
+            try:
+                with anyio.fail_after(min(self._timeout_s, within_s)) as scope:
+                    reading.within(scope)
+                    async with self._session(tenant, url, delivery) as session:
+                        answer = _plain(await _call_tool(session, tool, arguments), delivery)
+            except Exception as error:
+                cause = f"{server}: {delivery.cause_of(error)}"
+                if answer is None:
+                    if delivery.may_have_begun:
+                        raise OutcomeUnknownError(cause) from error
+                    raise UpstreamUnavailableError(cause) from error
+                logger.warning("MCP server answered, then its session failed to close: %s", cause)
+        return answer
 
     async def tools_of(
         self, tenant: Tenant, server: str, within_s: float = math.inf
     ) -> list[ToolSpec]:
+        return (await self._list_server(tenant, server, within_s)).specs
+
+    async def _list_server(self, tenant: Tenant, server: str, within_s: float) -> "_ServersTools":
         url = self._url(server)
-        delivery = _Delivery(self._max_response_bytes)
-        try:
-            with anyio.fail_after(min(self._timeout_s, within_s)):
-                async with self._session(tenant, url, delivery) as session:
-                    listed = await _list_tools(session)
-        except Exception as error:
-            raise UpstreamUnavailableError(delivery.cause_of(error)) from error
+        async with self._room.reading(tenant.id) as reading:
+            delivery = _Delivery(Intake(self._max_response_bytes, reading))
+            try:
+                with anyio.fail_after(min(self._timeout_s, within_s)) as scope:
+                    reading.within(scope)
+                    async with self._session(tenant, url, delivery) as session:
+                        listed = await _list_tools(session)
+            except Exception as error:
+                raise UpstreamUnavailableError(delivery.cause_of(error)) from error
         if len(listed) > MAX_TOOLS_PER_SERVER:
             logger.warning(
                 "MCP server %s offers over %d tools; the rest are left out",
                 server, MAX_TOOLS_PER_SERVER,
             )  # fmt: skip
         token = delivery.sent_token
-        return [_spec(server, tool, token) for tool in listed[:MAX_TOOLS_PER_SERVER]]
+        specs = [_spec(server, tool, token) for tool in listed[:MAX_TOOLS_PER_SERVER]]
+        return _ServersTools(specs, reading.unpacked)
 
     def _url(self, server: str) -> str:
         try:
@@ -161,6 +177,12 @@ class HttpMcpUpstreams:
             }
             await session.initialize()
             yield session
+
+
+@dataclass(frozen=True)
+class _ServersTools:
+    specs: list[ToolSpec]
+    unpacked: int  # about how much memory they take
 
 
 def _has_credentials(url: str) -> bool:
@@ -197,6 +219,15 @@ async def _call_tool(
     return await session.send_request(types.CallToolRequest(params=params), types.CallToolResult)
 
 
+def _plain(answer: types.CallToolResult, delivery: "_Delivery") -> ToolResult:
+    return ToolResult(
+        content=tuple(block.model_dump(mode="json", exclude_none=True) for block in answer.content),
+        is_error=answer.is_error,
+        structured_content=answer.structured_content,
+        sent_token=delivery.sent_token,
+    )
+
+
 class RedirectRefusedError(Exception):
     """The server answered with a redirect. The configured URL must be its final address."""
 
@@ -204,11 +235,10 @@ class RedirectRefusedError(Exception):
 class _Delivery:
     """Watches one session's HTTP traffic: how far its tool call got, and how much comes back."""
 
-    def __init__(self, max_response_bytes: int) -> None:
+    def __init__(self, intake: Intake) -> None:
         self.may_have_begun = False
         self.sent_token: str | None = None
-        self._max_response_bytes = max_response_bytes
-        self._cut_off = False
+        self._intake = intake
         self._refused_with: int | None = None
 
     async def on_request(self, request: httpx2.Request) -> None:
@@ -218,12 +248,9 @@ class _Delivery:
     async def on_response(self, response: httpx2.Response) -> None:
         if response.has_redirect_location:
             raise RedirectRefusedError
-        limit_body(response, self._max_response_bytes, self._on_cut_off)
+        limit_body(response, self._intake)
         if response.request.method == "POST" and response.status_code >= 400:
             self._refused_with = response.status_code
-
-    def _on_cut_off(self) -> None:
-        self._cut_off = True
 
     async def _on_call_progress(self, event: str, _: Mapping[str, Any]) -> None:
         # httpcore names each step. Only opening the connection is sure to come before the
@@ -237,8 +264,8 @@ class _Delivery:
         causes = list(dict.fromkeys(_name(leaf) for leaf in _leaves(error)))
         if self._refused_with is not None:
             causes.append(f"HTTP {self._refused_with}")
-        if self._cut_off:
-            causes.append(f"response over {self._max_response_bytes} bytes")
+        if self._intake.cut_off:
+            causes.append(self._intake.cut_off)
         return ", ".join(causes)[:_MAX_CAUSE_CHARS]
 
 

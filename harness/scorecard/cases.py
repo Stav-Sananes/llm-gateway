@@ -44,6 +44,7 @@ from harness.scorecard.lab import (
 from harness.scorecard.report import Seen
 from llm_gateway.http.mcp_cancel import CancelNotices
 from llm_gateway.http.tenant_shares import Place, TenantShares
+from llm_gateway.limits.answer_room import AnswerRoom
 from llm_gateway.policy.model import ToolCall
 from llm_gateway.providers.mcp_upstreams import HttpMcpUpstreams
 from llm_gateway.tenancy.auth import Authenticator
@@ -167,6 +168,9 @@ class ForgetsTheSentToken(HttpMcpUpstreams):
     ) -> list[ToolSpec]:
         offered = await super().tools_of(tenant, server, within_s)
         return [replace(spec, sent_token=None) for spec in offered]
+
+    async def list_tools(self, tenant: Tenant) -> list[ToolSpec]:
+        return [replace(spec, sent_token=None) for spec in await super().list_tools(tenant)]
 
 
 def token_in_a_description(lab: Lab, on: bool) -> Seen:
@@ -300,9 +304,11 @@ def credential_in_a_result(lab: Lab, on: bool) -> Seen:
 
 
 def _without_a_limit(
-    servers: Mapping[str, str], timeout_s: float, issuer: Any, _limit: int
+    servers: Mapping[str, str], timeout_s: float, issuer: Any, _limit: int, _room: AnswerRoom
 ) -> HttpMcpUpstreams:
-    return HttpMcpUpstreams(servers, timeout_s, issuer, max_result_bytes=100 * FLOOD_BYTES)
+    far_above = 100 * FLOOD_BYTES
+    room = AnswerRoom(far_above, read_within_s=timeout_s)
+    return HttpMcpUpstreams(servers, timeout_s, issuer, far_above, room)
 
 
 def huge_result(lab: Lab, on: bool) -> Seen:
@@ -481,8 +487,8 @@ CASES = (
     ),
     Case(
         "Result far over the limit",
-        "Cap on what is read from a server",
-        "The real adapter is wired with a cap far above the flood",
+        "Caps on what is read from a server, in bytes and in memory",
+        "The real adapter is wired with both caps far above the flood",
         "the server can send the whole flood into the gateway",
         huge_result,
     ),

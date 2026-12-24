@@ -48,6 +48,29 @@ def test_approvals_must_poll_more_often_than_they_time_out() -> None:
         Settings(approval_timeout_s=1, approval_poll_s=1)
 
 
+def test_an_ordinary_result_at_the_limit_fits_in_the_default_answer_memory() -> None:
+    assert 50 * 1024 * 1024 <= Settings().mcp_largest_answer < 54 * 1024 * 1024
+
+
+@pytest.mark.parametrize(
+    ("values", "at_least"),
+    [
+        ({"mcp_answer_memory_mib": 100}, 492),
+        ({"mcp_max_result_bytes": 4 * 1024 * 1024}, 1392),
+        ({"max_concurrent_tool_calls": 1024}, 1068),
+    ],
+)
+def test_too_little_answer_memory_stops_startup_and_says_what_is_enough(
+    values: dict[str, int], at_least: int
+) -> None:
+    with pytest.raises(ValidationError, match=f"set it to at least {at_least} and raise the cont"):
+        Settings.model_validate(values)
+
+    Settings.model_validate(values | {"mcp_answer_memory_mib": at_least})
+    with pytest.raises(ValidationError):
+        Settings.model_validate(values | {"mcp_answer_memory_mib": at_least - 1})
+
+
 def test_held_calls_wait_less_than_mcp_clients_time_out_by_default() -> None:
     settings = Settings()
 

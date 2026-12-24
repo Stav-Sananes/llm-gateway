@@ -74,6 +74,8 @@ gateway:
     limits:
       # No CPU limit: throttling shows up as event-loop lag, and the gateway would shed
       # load while the node has CPU to spare.
+      # Memory: at least 512 MiB more than GATEWAY_MCP_ANSWER_MEMORY_MIB (512), which goes into
+      # `config` as MCP_ANSWER_MEMORY_MIB.
       memory: 1Gi
   podAnnotations: {}
   nodeSelector: {}

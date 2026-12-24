@@ -9,11 +9,13 @@ from typing import Any
 import anyio
 import httpx
 import pytest
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from llm_gateway.audit.log import AuditLog
 from llm_gateway.http.admission import Admission, LoopLag
 from llm_gateway.http.mcp_endpoint import ORIGIN_KEY, build_mcp_app, build_mcp_server
 from llm_gateway.http.tenant_shares import TenantShares
+from llm_gateway.limits.answer_room import SMALL_ANSWERS, AnswerRoom
 from llm_gateway.limits.token_bucket import InMemoryRateLimiter
 from llm_gateway.policy.model import Decision
 from llm_gateway.tenancy.admin import TenantAdmin
@@ -21,9 +23,10 @@ from llm_gateway.tenancy.auth import Authenticator
 from llm_gateway.tenancy.keys import issue_key
 from llm_gateway.tenancy.model import Tenant
 from llm_gateway.tenancy.ports import TenantStoreUnavailableError
-from llm_gateway.tools.definition_check import PINS_UNAVAILABLE
+from llm_gateway.tools.definition_check import PINS_UNAVAILABLE, DefinitionCheck
 from llm_gateway.tools.gateway import ToolGateway
 from llm_gateway.tools.model import ToolResult, ToolSpec
+from llm_gateway.tools.pinning import FirstSight
 from tests.support.in_memory_audit_store import InMemoryAuditStore
 from tests.support.in_memory_key_cache import InMemoryKeyCache
 from tests.support.in_memory_pin_store import InMemoryPinStore
@@ -87,6 +90,7 @@ class LimitedEndpoint:
         burst: int,
         shares: TenantShares | None = None,
         upstreams: CountingUpstreams | None = None,
+        room: AnswerRoom | None = None,
     ) -> None:
         self.now = 0.0
         self.upstreams = upstreams or CountingUpstreams()
@@ -94,13 +98,14 @@ class LimitedEndpoint:
         self.audit = InMemoryAuditStore()
         self._tenants, self._keys = InMemoryTenantStore(), InMemoryKeyCache()
         self.pins = InMemoryPinStore()
-        tools = ToolGateway(
-            self.upstreams, trusting(self.upstreams, self.pins), self.policy, AuditLog(self.audit)
-        )
+        definitions = DefinitionCheck(self.upstreams, self.pins, FirstSight.TRUST, room)
+        tools = ToolGateway(self.upstreams, definitions, self.policy, AuditLog(self.audit))
         limiter = InMemoryRateLimiter(burst, 0.1, clock=lambda: self.now)
-        self._app, self._sessions = build_mcp_app(
-            build_mcp_server(tools, limiter, shares),
+        self.app: ASGIApp
+        self.app, self._sessions = build_mcp_app(
+            build_mcp_server(tools, limiter, shares, room),
             Authenticator(self._tenants, self._keys),
+            room=room,
         )
 
     @asynccontextmanager
@@ -109,7 +114,7 @@ class LimitedEndpoint:
         await admin.create_tenant(tenant_name)
         key = (await admin.create_key(tenant_name)).plaintext
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(self._app),
+            transport=httpx.ASGITransport(self.app),
             base_url="http://t",
             headers=MCP_HEADERS | {"Authorization": f"Bearer {key}"},
         ) as client:
@@ -374,3 +379,80 @@ async def test_a_server_cannot_put_the_mark_anywhere_in_the_metadata_of_its_resu
     assert first["_meta"] == second["_meta"] == resource["_meta"] == honest
     assert resource["resource"]["_meta"] == honest
     assert "_meta" not in only_forged
+
+
+class LargeAnswers(CountingUpstreams):
+    """Every answer needs room. Notes how many tenants had some when a tool started to run."""
+
+    def __init__(self, room: AnswerRoom) -> None:
+        super().__init__()
+        self.room = room
+        self.taken_when_running: list[int] = []
+        self.answered = anyio.Event()
+        self.finish = anyio.Event()
+        self.finish.set()
+
+    async def list_tools(self, tenant: Tenant) -> Sequence[ToolSpec]:
+        await self._read_a_large_answer(tenant)
+        return await super().list_tools(tenant)
+
+    async def tools_of(self, tenant: Tenant, *args: Any) -> Sequence[ToolSpec]:
+        await self._read_a_large_answer(tenant)
+        return await super().tools_of(tenant, *args)
+
+    async def call(self, tenant: Tenant, *args: Any) -> ToolResult:
+        self.taken_when_running.append(self.room.tenants)
+        await self._read_a_large_answer(tenant)
+        self.answered.set()
+        await self.finish.wait()
+        return await super().call(tenant, *args)
+
+    async def _read_a_large_answer(self, tenant: Tenant) -> None:
+        async with self.room.reading(tenant.id) as reading:
+            await reading.response().take_in(b"x" * (SMALL_ANSWERS + 1))
+
+
+@pytest.mark.parametrize("ask", ["list", "call", "call after a lookup"])
+async def test_a_large_answer_keeps_its_room_until_it_is_sent_but_not_while_a_tool_runs(
+    ask: str,
+) -> None:
+    room = AnswerRoom()
+    upstreams = LargeAnswers(room)
+    endpoint = LimitedEndpoint(burst=9, upstreams=upstreams, room=room)
+    taken_when_sending: list[int] = []
+    app = endpoint.app
+
+    async def watched(scope: Scope, receive: Receive, send: Send) -> None:
+        async def watched_send(message: Message) -> None:
+            if message["type"] == "http.response.body":
+                taken_when_sending.append(room.tenants)
+            await send(message)
+
+        await app(scope, receive, watched_send)
+
+    endpoint.app = watched
+    async with endpoint.running() as client:
+        if ask == "call after a lookup":
+            await self_contained_call(client)
+        else:
+            await answer(client, LIST_TOOLS if ask == "list" else CALL_TOOL)
+
+    assert upstreams.taken_when_running == ([] if ask == "list" else [0])
+    assert set(taken_when_sending) == {1}
+    assert room.tenants == 0
+
+
+async def test_a_client_that_hangs_up_gives_the_room_back() -> None:
+    room = AnswerRoom()
+    upstreams = LargeAnswers(room)
+    upstreams.finish = anyio.Event()
+    endpoint = LimitedEndpoint(burst=9, upstreams=upstreams, room=room)
+    async with endpoint.running() as client:
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(answer, client, CALL_TOOL)
+                await upstreams.answered.wait()
+                assert room.tenants == 1
+                tasks.cancel_scope.cancel()
+
+        assert room.tenants == 0

@@ -239,7 +239,13 @@ class ToolGateway:
         fingerprint = result_fingerprint(result)  # of what the server sent, always
         withheld = fingerprint["result_bytes"] > self._limits.max_result_bytes
         outcome = {"is_error": result.is_error, "withheld": withheld} | fingerprint
-        if not withheld:
+        if withheld:
+            # Let go of the large one here, before the wait for the database.
+            result = ToolResult.error(
+                f"{call.qualified_name} returned {fingerprint['result_bytes']} bytes; "
+                f"the limit is {self._limits.max_result_bytes}."
+            )
+        else:
             # Off the event loop: a large result takes a while.
             checked = await anyio.to_thread.run_sync(check_result, result)
             result = checked.result
@@ -248,11 +254,6 @@ class ToolGateway:
                 {"kind": kind, "count": count} for kind, count in checked.replaced.items()
             ]
         await self._record_outcome(tenant, call, "tool.call.completed", outcome)
-        if withheld:
-            return ToolResult.error(
-                f"{call.qualified_name} returned {fingerprint['result_bytes']} bytes; "
-                f"the limit is {self._limits.max_result_bytes}."
-            )
         return result
 
     async def _not_sent(

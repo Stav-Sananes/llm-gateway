@@ -1,5 +1,6 @@
 """Composition root: the only place that knows concrete classes and wires them together."""
 
+import gc
 import logging
 import signal
 import socket
@@ -33,6 +34,7 @@ from llm_gateway.http.app import create_app
 from llm_gateway.http.mcp_cancel import CancelNotices
 from llm_gateway.http.mcp_endpoint import build_mcp_app, build_mcp_server
 from llm_gateway.http.tenant_shares import TenantShares
+from llm_gateway.limits.answer_room import AnswerRoom
 from llm_gateway.limits.policies import FailOpenRateLimiter, UnlimitedBudget
 from llm_gateway.limits.ports import RateLimiter, TokenBudget
 from llm_gateway.limits.token_bucket import InMemoryRateLimiter
@@ -301,15 +303,19 @@ def build_app(settings: Settings) -> FastAPI:
             max_pending_per_tenant=settings.approval_max_pending_per_tenant,
         ),
     )
+    answer_room = AnswerRoom(settings.mcp_largest_answer, on_refused=lambda: shed("large_answer"))
     upstreams = HttpMcpUpstreams(
         settings.mcp_servers,
         settings.mcp_timeout_s,
         build_upstream_tokens(settings),
         settings.mcp_max_result_bytes,
+        answer_room,
     )
     tools = ToolGateway(
         upstreams,
-        DefinitionCheck(upstreams, PostgresPinStore(engine), settings.tool_first_sight),
+        DefinitionCheck(
+            upstreams, PostgresPinStore(engine), settings.tool_first_sight, answer_room
+        ),
         policy,
         audit,
         ToolLimits(
@@ -323,9 +329,9 @@ def build_app(settings: Settings) -> FastAPI:
         policy_turns=TenantTurns(at_once=1, on_refused=lambda: shed("policy")),
     )
     mcp_limiter = build_mcp_rate_limiter(settings, redis)
-    mcp_server = build_mcp_server(tools, mcp_limiter, tool_shares)
+    mcp_server = build_mcp_server(tools, mcp_limiter, tool_shares, answer_room)
     mcp_app, mcp_sessions = build_mcp_app(
-        mcp_server, authenticator, CancelNotices(hold, mcp_limiter)
+        mcp_server, authenticator, CancelNotices(hold, mcp_limiter), answer_room
     )
 
     @asynccontextmanager
@@ -379,8 +385,10 @@ _THREAD_SWITCH_S = 0.0005
 
 def run(settings: Settings) -> None:
     sys.setswitchinterval(_THREAD_SWITCH_S)
+    app = build_app(settings)
+    gc.freeze()  # garbage collections then skip all that lives until the end anyway
     uvicorn.run(
-        build_app(settings),
+        app,
         host=settings.host,
         port=settings.port,
         timeout_graceful_shutdown=settings.shutdown_timeout_s,

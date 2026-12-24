@@ -19,7 +19,7 @@ refused listing is a JSON-RPC error: an empty list would say there are no tools.
 
 import math
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
@@ -40,6 +40,7 @@ from llm_gateway.http.auth import bearer_key
 from llm_gateway.http.mcp_cancel import CancelNotices, ClientSessions, cancel_ref
 from llm_gateway.http.presenter import error_payload
 from llm_gateway.http.tenant_shares import OverShareError, Place, TenantShares
+from llm_gateway.limits.answer_room import AnswerRoom
 from llm_gateway.limits.ports import RateLimitedError, RateLimiter
 from llm_gateway.tenancy.auth import Authenticator, InvalidApiKeyError
 from llm_gateway.tenancy.keys import hash_key
@@ -63,9 +64,13 @@ ORIGIN_KEY = f"{_OUR_META}origin"
 
 
 def build_mcp_server(
-    tools: ToolGateway, limiter: RateLimiter, shares: TenantShares | None = None
+    tools: ToolGateway,
+    limiter: RateLimiter,
+    shares: TenantShares | None = None,
+    room: AnswerRoom | None = None,
 ) -> Server[Any]:
     shares = shares or TenantShares(Admission(LoopLag()))
+    room = room or AnswerRoom()
 
     async def list_tools(
         ctx: Any, params: types.PaginatedRequestParams | None
@@ -79,7 +84,10 @@ def build_mcp_server(
                 refused.code, str(refused), {"retry_after_s": refused.retry_after_s}
             ) from None
         try:
-            specs = await tools.list_tools(_tenant_of(ctx))
+            tenant = _tenant_of(ctx)
+            # For a lookup, the lists are gone before the call that follows it.
+            async with room.stay(tenant.id) if _is_lookup_for_a_call(ctx) else nullcontext():
+                specs = await tools.list_tools(tenant)
         except PinsUnavailableError:
             if _is_lookup_for_a_call(ctx):
                 return types.ListToolsResult(tools=[])
@@ -122,14 +130,32 @@ def build_mcp_app(
     server: Server[Any],
     authenticator: Authenticator,
     cancels: CancelNotices | None = None,  # None: no call is ever held
+    room: AnswerRoom | None = None,
 ) -> tuple[ASGIApp, StreamableHTTPSessionManager]:
     """The ASGI app to mount at /mcp, and the session manager whose run() the host's
     lifespan must enter (mounted apps don't get their own lifespan)."""
     manager = StreamableHTTPSessionManager(app=server, stateless=True, json_response=True)
     app: ASGIApp = _WatchDisconnect(manager.handle_request)
+    app = _RoomForAnswers(app, room or AnswerRoom())
     if cancels is not None:
         app = ClientSessions(app, cancels)
     return _BearerAuth(app, authenticator), manager
+
+
+class _RoomForAnswers:
+    """Large answers of MCP servers give their room back once the response has been handed over.
+    The SDK keeps copies of them until then, long after the tool handler is done."""
+
+    def __init__(self, app: ASGIApp, room: AnswerRoom) -> None:
+        self._app = app
+        self._room = room
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+        async with self._room.stay(scope["state"]["tenant"].id):
+            await self._app(scope, receive, send)
 
 
 class ClientPresence(PatientWaiter):

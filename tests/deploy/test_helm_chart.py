@@ -149,6 +149,24 @@ def test_the_gateway_gets_time_to_close_held_calls_before_it_is_killed(
     assert spec["terminationGracePeriodSeconds"] - pre_stop_s - shutdown_s >= 5
 
 
+KIND_VALUES = yaml.safe_load((ROOT / "deploy/kind/values.yaml").read_text())
+
+
+@pytest.mark.parametrize("values", [{}, KIND_VALUES], ids=["the chart's own", "kind"])
+def test_the_memory_limit_leaves_room_for_the_gateway_itself_next_to_tool_answers(
+    render: Callable[..., list[Manifest]], values: dict[str, Any]
+) -> None:
+    manifests = render(**values)
+    [container] = pod_specs(manifests)[GATEWAY]["containers"]
+    limit = container["resources"]["limits"]["memory"]
+    settings = find(manifests, "ConfigMap", f"{GATEWAY}-config")["data"]
+    default = Settings.model_fields["mcp_answer_memory_mib"].default
+    answers = int(settings.get("GATEWAY_MCP_ANSWER_MEMORY_MIB", default))
+
+    limit_mib = {"Gi": 1024, "Mi": 1}[limit[-2:]] * int(limit[:-2])
+    assert limit_mib >= answers + 512  # what config.py asks for
+
+
 def test_readiness_does_not_depend_on_the_model_providers(
     render: Callable[..., list[Manifest]],
 ) -> None:
