@@ -1,6 +1,6 @@
 # Load run: `docker compose -f compose.yaml -f load/compose.load.yaml up -d`, or load/run.sh.
-# The gateway's upstream becomes a fake LLM with a fixed latency, and per-tenant limits are
-# lifted, so what's measured is the gateway itself. See docs/design/13-load-test.md.
+# The gateway's upstream becomes a fake LLM with a fixed latency, and the tenant's chat
+# limits are lifted, so what's measured is the gateway itself. See docs/design/13-load-test.md.
 services:
   fake-llm:
     build:
