@@ -27,6 +27,6 @@ async def empty_tables(engine: AsyncEngine) -> None:
     """Clean at the start of each test, so a failed test leaves evidence behind."""
     async with engine.begin() as connection:
         await connection.exec_driver_sql(
-            "TRUNCATE approvals, audit_events, audit_heads, api_keys, tenants, tool_pins,"
-            " usage_events"
+            "TRUNCATE approvals, audit_events, audit_heads, api_keys, cancelled_calls, tenants,"
+            " tool_pins, usage_events"
         )

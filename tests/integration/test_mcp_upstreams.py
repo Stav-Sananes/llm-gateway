@@ -1,6 +1,7 @@
 """The MCP upstream adapter, talking real MCP over Streamable HTTP to fake servers."""
 
 import logging
+import math
 import time
 import tracemalloc
 from collections.abc import AsyncIterator, Iterator
@@ -160,8 +161,9 @@ WRITE = {"path": "/sandbox/a", "content": "pay 100"}
 RAN_ONCE = [("write_file", WRITE)]
 
 
-async def write(url: str, timeout_s: float = 5) -> ToolResult:
-    return await HttpMcpUpstreams({"fs": url}, timeout_s).call(ACME, "fs", "write_file", WRITE)
+async def write(url: str, timeout_s: float = 5, within_s: float = math.inf) -> ToolResult:
+    upstreams = HttpMcpUpstreams({"fs": url}, timeout_s)
+    return await upstreams.call(ACME, "fs", "write_file", WRITE, within_s)
 
 
 async def test_a_server_gone_before_the_call_is_sent_is_unavailable() -> None:
@@ -483,3 +485,19 @@ def test_a_url_with_a_password_would_replace_the_token_so_it_is_refused() -> Non
     with pytest.raises(ValueError, match=r"user name or password.*\['sql'\]") as raised:
         HttpMcpUpstreams(servers, 5, TOKENS)
     assert "hunter2" not in str(raised.value)
+
+
+async def test_a_caller_with_less_time_than_the_timeout_gets_its_answer_sooner() -> None:
+    with silent_local_url() as url, pytest.raises(UpstreamUnavailableError):
+        started = time.monotonic()
+        try:
+            await write(url, timeout_s=30, within_s=0.2)
+        finally:
+            assert time.monotonic() - started < 10
+
+
+async def test_a_call_with_no_time_left_is_not_sent() -> None:
+    with troubled_fs(Trouble.RUNS_LATE) as fs, pytest.raises(UpstreamUnavailableError):
+        await write(fs.url, within_s=-1)
+
+    assert fs.log.calls == []

@@ -4,6 +4,9 @@
                          └─► timeout ─► expired       (the gateway closes it)
                          └─► client gone / cancelled ─► abandoned
 
+A client that cancels says so in a request of its own, which any replica may get. That one
+closes the hold in the store, and the replica that waits sees it at its next poll.
+
 A poll that fails (the store briefly unreachable) is retried until the deadline: a human
 may already have approved, and one bad read must not lose that.
 
@@ -17,6 +20,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
+from uuid import UUID
 
 import anyio
 
@@ -32,10 +36,17 @@ _CLOSE_TIMEOUT_S = 5.0  # closing a hold on the way out, even when cancelled
 class Waiter(Protocol):
     """Whoever waits for the decision: the client of the held call."""
 
+    @property
+    def cancel_ref(self) -> str | None:
+        """What this client's cancel of this call would carry; None if it can't be told."""
+        ...
+
     def has_left(self) -> bool: ...
 
 
 class _StaysWaiting:
+    cancel_ref = None
+
     def has_left(self) -> bool:
         return False
 
@@ -45,8 +56,7 @@ STAYS_WAITING = _StaysWaiting()
 
 @dataclass(frozen=True)
 class HoldSettings:
-    # How long the client waits for a human. Keep it below the MCP client's own request
-    # timeout (60 s in the TypeScript SDK), or the client gives up first.
+    # How long the client waits for a human. Settings checks that it leaves time for the call.
     timeout_s: float = 50.0
     poll_s: float = 0.5
     max_pending_per_tenant: int = 10  # each held call keeps a client request open
@@ -82,7 +92,7 @@ class ApprovalHold:
 
         Raises TooManyPendingError, or ApprovalUnavailableError when the store can't park
         or close it: either way the call must not run."""
-        approval = self._new(call, reasons)
+        approval = self._new(call, reasons, waiter.cancel_ref)
         try:
             await self._store.hold(approval, self._settings.max_pending_per_tenant, self._clock())
         except anyio.get_cancelled_exc_class():
@@ -102,6 +112,12 @@ class ApprovalHold:
             await self._abandon(approval)  # shutting down: nobody will act on a decision
             raise
 
+    async def cancel(self, tenant_id: UUID, cancel_ref: str) -> None:
+        """The client gave up on this call. Too late once a human has decided.
+
+        Raises ApprovalUnavailableError when the store can't be told."""
+        await self._store.cancel(tenant_id, cancel_ref, self._clock())
+
     async def _poll(self, approval: Approval) -> Approval | None:
         """The approval once decided; None while pending or unreadable for now."""
         try:
@@ -113,7 +129,7 @@ class ApprovalHold:
             raise ApprovalUnavailableError(f"approval {approval.id} disappeared")
         return None if current.status is ApprovalStatus.PENDING else current
 
-    def _new(self, call: ToolCall, reasons: Sequence[str]) -> Approval:
+    def _new(self, call: ToolCall, reasons: Sequence[str], cancel_ref: str | None) -> Approval:
         now = self._clock()
         return Approval(
             id=uuid.uuid4(),
@@ -125,6 +141,7 @@ class ApprovalHold:
             status=ApprovalStatus.PENDING,
             requested_at=now,
             expires_at=now + timedelta(seconds=self._settings.timeout_s),
+            cancel_ref=cancel_ref,
         )
 
     async def _close(self, approval: Approval, status: ApprovalStatus) -> Approval:

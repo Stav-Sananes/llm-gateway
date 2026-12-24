@@ -6,14 +6,19 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, insert, select, text, update
+from sqlalchemy import Update, delete, exists, func, insert, select, text, update
+from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.engine import Row
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from llm_gateway.approvals.model import Approval, ApprovalStatus
-from llm_gateway.approvals.ports import ApprovalUnavailableError, TooManyPendingError
-from llm_gateway.storage.tables import approvals
+from llm_gateway.approvals.model import CANCELLED_BY_CLIENT, GATEWAY, Approval, ApprovalStatus
+from llm_gateway.approvals.ports import (
+    CANCEL_REMEMBERED,
+    ApprovalUnavailableError,
+    TooManyPendingError,
+)
+from llm_gateway.storage.tables import approvals, cancelled_calls
 
 _UNAVAILABLE = (SQLAlchemyError, OSError, TimeoutError)
 
@@ -36,13 +41,43 @@ class PostgresApprovalStore:
             async with self._engine.begin() as connection:
                 # One tenant's holds are counted and added one at a time, so concurrent
                 # calls can't all slip under the limit together.
-                await connection.execute(
-                    text("SELECT pg_advisory_xact_lock(hashtextextended(:tenant, 0))"),
-                    {"tenant": f"approvals:{approval.tenant_id}"},
-                )
+                await _one_at_a_time(connection, approval.tenant_id)
                 if (await connection.execute(waiting)).scalar_one() >= max_pending:
                     raise TooManyPendingError(f"{max_pending} calls already wait for approval")
                 await connection.execute(insert(approvals).values(**_columns(approval)))
+                if approval.cancel_ref is not None:
+                    already = exists().where(
+                        cancelled_calls.c.tenant_id == approval.tenant_id,
+                        cancelled_calls.c.cancel_ref == approval.cancel_ref,
+                        cancelled_calls.c.cancelled_at > now - CANCEL_REMEMBERED,
+                    )
+                    await connection.execute(
+                        _abandon(now).where(approvals.c.id == approval.id, already)
+                    )
+        except _UNAVAILABLE as error:
+            raise ApprovalUnavailableError(type(error).__name__) from error
+
+    async def cancel(self, tenant_id: UUID, cancel_ref: str, at: datetime) -> None:
+        waiting = _abandon(at).where(
+            approvals.c.tenant_id == tenant_id, approvals.c.cancel_ref == cancel_ref
+        )
+        forgotten = delete(cancelled_calls).where(
+            cancelled_calls.c.tenant_id == tenant_id,
+            cancelled_calls.c.cancelled_at <= at - CANCEL_REMEMBERED,
+        )
+        remembered = (
+            upsert(cancelled_calls)
+            .values(tenant_id=tenant_id, cancel_ref=cancel_ref, cancelled_at=at)
+            .on_conflict_do_nothing()
+        )
+        try:
+            async with self._engine.begin() as connection:
+                # The same lock as hold: the call is either parked already, and abandoned
+                # here, or parked after this commits, and then finds the cancel.
+                await _one_at_a_time(connection, tenant_id)
+                if (await connection.execute(waiting)).rowcount == 0:
+                    await connection.execute(forgotten)
+                    await connection.execute(remembered)
         except _UNAVAILABLE as error:
             raise ApprovalUnavailableError(type(error).__name__) from error
 
@@ -96,6 +131,28 @@ class PostgresApprovalStore:
         return [_approval(row) for row in rows]
 
 
+async def _one_at_a_time(connection: AsyncConnection, tenant_id: UUID) -> None:
+    """Until this transaction ends, no other one holds or cancels a call of this tenant."""
+    await connection.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:tenant, 0))"),
+        {"tenant": f"approvals:{tenant_id}"},
+    )
+
+
+def _abandon(at: datetime) -> Update:
+    """Pending approvals only, like every decision: an approved call stays approved."""
+    return (
+        update(approvals)
+        .where(approvals.c.status == ApprovalStatus.PENDING.value)
+        .values(
+            status=ApprovalStatus.ABANDONED.value,
+            decided_at=at,
+            decided_by=GATEWAY,
+            note=CANCELLED_BY_CLIENT,
+        )
+    )
+
+
 def _columns(approval: Approval) -> dict[str, Any]:
     return {
         "id": approval.id,
@@ -110,6 +167,7 @@ def _columns(approval: Approval) -> dict[str, Any]:
         "decided_at": approval.decided_at,
         "decided_by": approval.decided_by,
         "note": approval.note,
+        "cancel_ref": approval.cancel_ref,
     }
 
 
@@ -127,4 +185,5 @@ def _approval(row: Row[Any]) -> Approval:
         decided_at=row.decided_at,
         decided_by=row.decided_by,
         note=row.note,
+        cancel_ref=row.cancel_ref,
     )

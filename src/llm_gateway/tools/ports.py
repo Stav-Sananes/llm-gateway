@@ -1,5 +1,6 @@
 """What the MCP aggregator needs from the upstream MCP servers."""
 
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any, Protocol
 
@@ -16,9 +17,14 @@ class UpstreamServers(Protocol):
         ...
 
     async def call(
-        self, tenant: Tenant, server: str, tool: str, arguments: Mapping[str, Any]
+        self,
+        tenant: Tenant,
+        server: str,
+        tool: str,
+        arguments: Mapping[str, Any],
+        within_s: float = math.inf,
     ) -> ToolResult:
-        """The server's answer, if one arrived.
+        """The server's answer, if one arrived in `within_s` and the server's own time limit.
 
         Raises UnknownToolError (no such server) or UpstreamUnavailableError only when the call
         was certainly not sent, and OutcomeUnknownError whenever it may have run. Their messages

@@ -8,6 +8,7 @@ from typing import Any
 from uuid import UUID
 
 GATEWAY = "gateway"  # decided_by when the gateway closed it, not a human
+CANCELLED_BY_CLIENT = "the client cancelled the call"  # the note on such a hold
 
 
 class ApprovalStatus(StrEnum):
@@ -32,3 +33,5 @@ class Approval:
     decided_at: datetime | None = None
     decided_by: str | None = None
     note: str | None = None
+    # What a cancel from the call's own client carries. None: only hanging up ends the wait.
+    cancel_ref: str | None = None

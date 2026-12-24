@@ -3,6 +3,11 @@
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# Kept back from the MCP client's own timeout: auth, the audit writes and the network.
+ANSWER_MARGIN_S = 5.0
+# What a call approved at the very last moment still gets to reach its server and answer.
+MIN_HELD_CALL_S = 5.0
+
 
 class RouteTarget(BaseModel):
     provider: str
@@ -80,9 +85,12 @@ class Settings(BaseSettings):
     # results over the second limit are withheld from the client.
     mcp_max_argument_bytes: int = Field(default=64 * 1024, gt=0)
     mcp_max_result_bytes: int = Field(default=1024 * 1024, gt=0)
-    # A call a policy holds for approval waits this long for a human. The MCP client's own
-    # request timeout must be longer (60 s in the TypeScript SDK), or the client gives up
-    # first and the hold is abandoned. Each tenant may have this many waiting at once.
+    # How long the tenants' MCP clients wait for an answer (60 s in the TypeScript SDK). Every
+    # tool call is answered 5 s before that, so one approved late gets less than mcp_timeout_s.
+    # Raise it only if every client is configured to wait longer.
+    mcp_client_timeout_s: float = Field(default=60.0, gt=ANSWER_MARGIN_S)
+    # A call a policy holds for approval waits this long for a human, at most 10 s less than
+    # its client waits. Each tenant may have this many waiting at once.
     approval_timeout_s: float = Field(default=50.0, gt=0, le=3600)
     approval_poll_s: float = Field(default=0.5, gt=0)
     approval_max_pending_per_tenant: int = Field(default=10, ge=0)
@@ -143,6 +151,19 @@ class Settings(BaseSettings):
     def _approvals_poll_within_their_timeout(self) -> "Settings":
         if self.approval_poll_s >= self.approval_timeout_s:
             raise ValueError("approval_poll_s must be shorter than approval_timeout_s")
+        return self
+
+    @model_validator(mode="after")
+    def _approved_calls_fit_in_the_clients_timeout(self) -> "Settings":
+        reserved = ANSWER_MARGIN_S + MIN_HELD_CALL_S
+        if self.approval_timeout_s + reserved > self.mcp_client_timeout_s:
+            raise ValueError(
+                f"a call approved at the last moment ({self.approval_timeout_s:g} s) could not be "
+                f"answered before its client gives up ({self.mcp_client_timeout_s:g} s): set "
+                f"GATEWAY_APPROVAL_TIMEOUT_S to {self.mcp_client_timeout_s - reserved:g} or less, "
+                "or, if every MCP client waits longer, GATEWAY_MCP_CLIENT_TIMEOUT_S to at least "
+                f"{self.approval_timeout_s + reserved:g}"
+            )
         return self
 
     @field_validator("anthropic_api_key", "upstream_token_private_key", mode="before")

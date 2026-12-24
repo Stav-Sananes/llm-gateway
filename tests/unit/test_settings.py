@@ -56,6 +56,14 @@ def test_held_calls_wait_less_than_mcp_clients_time_out_by_default() -> None:
         Settings(approval_timeout_s=3601)
 
 
+def test_a_hold_that_leaves_no_time_for_the_call_stops_startup_and_says_what_to_change() -> None:
+    Settings(approval_timeout_s=50, mcp_client_timeout_s=60)
+    Settings(approval_timeout_s=3600, mcp_client_timeout_s=3610)
+
+    with pytest.raises(ValueError, match=r"GATEWAY_APPROVAL_TIMEOUT_S to 50 or less.*at least 61"):
+        Settings(approval_timeout_s=51)
+
+
 @pytest.mark.parametrize(
     "field", ["max_concurrent_chats", "max_concurrent_tool_calls", "max_loop_lag_s"]
 )

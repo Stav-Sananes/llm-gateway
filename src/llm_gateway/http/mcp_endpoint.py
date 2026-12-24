@@ -8,7 +8,8 @@ Another one watches for the client hanging up. The SDK runs tool handlers in its
 group, so a client that disconnects never cancels its handler. A call held for approval
 would then go on waiting, and run once approved, with nobody there for the result. The
 handler learns that its client has left from a ClientPresence, through a context
-variable: tasks inherit the context of the request that started them.
+variable: tasks inherit the context of the request that started them. A client that cancels
+and stays connected is the other half: see mcp_cancel.py.
 
 A tenant's tools/list and tools/call requests share one rate limit, checked before anything
 else is done for them. A refused call is a tool result, which the model reads and can act
@@ -18,6 +19,7 @@ on. A refused listing is a JSON-RPC error: an empty list would say there are no 
 import math
 from collections.abc import Mapping
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any
 
 import anyio
@@ -32,6 +34,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from llm_gateway.approvals.hold import STAYS_WAITING, Waiter
 from llm_gateway.http.admission import Admission, AtCapacityError, LoopLag
 from llm_gateway.http.auth import tenant_for_header
+from llm_gateway.http.mcp_cancel import CancelNotices, ClientSessions, cancel_ref
 from llm_gateway.http.presenter import error_payload
 from llm_gateway.limits.ports import RateLimitedError, RateLimiter
 from llm_gateway.tenancy.auth import Authenticator, InvalidApiKeyError
@@ -82,7 +85,8 @@ def build_mcp_server(
         except AtCapacityError:
             return _to_mcp(ToolResult.error("The gateway is at capacity. Retry shortly."))
         try:
-            result = await tools.call(tenant, params.name, params.arguments or {}, _client.get())
+            client = _Caller(_client.get(), cancel_ref(ctx.request.headers, ctx.request_id))
+            result = await tools.call(tenant, params.name, params.arguments or {}, client)
         finally:
             ticket.release()
         return _to_mcp(result)
@@ -91,16 +95,23 @@ def build_mcp_server(
 
 
 def build_mcp_app(
-    server: Server[Any], authenticator: Authenticator
+    server: Server[Any],
+    authenticator: Authenticator,
+    cancels: CancelNotices | None = None,  # None: no call is ever held
 ) -> tuple[ASGIApp, StreamableHTTPSessionManager]:
     """The ASGI app to mount at /mcp, and the session manager whose run() the host's
     lifespan must enter (mounted apps don't get their own lifespan)."""
     manager = StreamableHTTPSessionManager(app=server, stateless=True, json_response=True)
-    return _BearerAuth(_WatchDisconnect(manager.handle_request), authenticator), manager
+    app: ASGIApp = _WatchDisconnect(manager.handle_request)
+    if cancels is not None:
+        app = ClientSessions(app, cancels)
+    return _BearerAuth(app, authenticator), manager
 
 
 class ClientPresence:
     """Whether the client of the current /mcp request is still connected."""
+
+    cancel_ref = None
 
     def __init__(self) -> None:
         self._left = anyio.Event()
@@ -113,6 +124,17 @@ class ClientPresence:
 
     async def wait_until_left(self) -> None:
         await self._left.wait()
+
+
+@dataclass(frozen=True)
+class _Caller:
+    """The client of one tools/call: it can hang up, or cancel by ref."""
+
+    connection: Waiter
+    cancel_ref: str | None
+
+    def has_left(self) -> bool:
+        return self.connection.has_left()
 
 
 _client: ContextVar[Waiter] = ContextVar("mcp_client", default=STAYS_WAITING)

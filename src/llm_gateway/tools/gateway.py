@@ -89,6 +89,7 @@ class ToolGateway:
     async def _governed_call(
         self, tenant: Tenant, qualified_name: str, arguments: Mapping[str, Any], client: Waiter
     ) -> ToolResult:
+        deadline = anyio.current_time() + self._limits.answer_within_s
         try:
             call = self._checked_call(tenant, qualified_name, arguments)
         except (UnknownToolError, ArgumentsTooLargeError) as error:
@@ -113,11 +114,16 @@ class ToolGateway:
         if decision.decision is Decision.DENY:
             return ToolResult.error(f"Denied by policy: {', '.join(decision.reasons)}")
         if decision.decision is Decision.REQUIRE_APPROVAL:
-            return await self._held(tenant, call, decision.reasons, client)
-        return await self._forward(tenant, call)
+            return await self._held(tenant, call, decision.reasons, client, deadline)
+        return await self._forward(tenant, call, deadline)
 
     async def _held(
-        self, tenant: Tenant, call: ToolCall, reasons: Sequence[str], client: Waiter
+        self,
+        tenant: Tenant,
+        call: ToolCall,
+        reasons: Sequence[str],
+        client: Waiter,
+        deadline: float,
     ) -> ToolResult:
         if self._hold is None:
             return ToolResult.error("This call needs a human's approval, which isn't set up.")
@@ -143,7 +149,7 @@ class ToolGateway:
             },
         )
         if approval.status is ApprovalStatus.APPROVED:
-            return await self._forward(tenant, call)
+            return await self._forward(tenant, call, deadline)
         if approval.status is ApprovalStatus.REJECTED:
             why = f": {approval.note}" if approval.note else ""
             return ToolResult.error(f"Rejected by {approval.decided_by}{why}")
@@ -164,9 +170,13 @@ class ToolGateway:
             )
         return ToolCall(tenant.id, tenant.name, server, tool, arguments)
 
-    async def _forward(self, tenant: Tenant, call: ToolCall) -> ToolResult:
+    async def _forward(self, tenant: Tenant, call: ToolCall, deadline: float) -> ToolResult:
+        # Waiting for approval has used some of the client's time: the call gets the rest.
+        within_s = deadline - anyio.current_time()
         try:
-            result = await self._upstreams.call(tenant, call.server, call.tool, call.arguments)
+            result = await self._upstreams.call(
+                tenant, call.server, call.tool, call.arguments, within_s
+            )
         except (UnknownToolError, UpstreamUnavailableError) as error:
             logger.warning("tool call %s not sent: %s", call.qualified_name, error)
             await self._record_outcome(tenant, call, "tool.call.failed", {"error": str(error)})

@@ -56,6 +56,9 @@ class ToolLimits:
     max_argument_bytes: int = 64 * 1024
     # An upstream result over this is withheld from the client (and still fingerprinted).
     max_result_bytes: int = 1024 * 1024
+    # The client is answered this soon after it asked, whatever its call is doing: it stops
+    # listening a little later (60 s in the TypeScript MCP SDK).
+    answer_within_s: float = 55.0
 
 
 def is_valid_server_name(name: str) -> bool:

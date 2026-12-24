@@ -9,8 +9,8 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from llm_gateway.approvals.model import Approval, ApprovalStatus
-from llm_gateway.approvals.ports import ApprovalStore, TooManyPendingError
+from llm_gateway.approvals.model import CANCELLED_BY_CLIENT, GATEWAY, Approval, ApprovalStatus
+from llm_gateway.approvals.ports import CANCEL_REMEMBERED, ApprovalStore, TooManyPendingError
 from llm_gateway.config import Settings
 from llm_gateway.main import build_engine
 from llm_gateway.storage.approval_store import PostgresApprovalStore
@@ -148,3 +148,87 @@ async def test_concurrent_holds_cannot_all_slip_under_the_limit(subject: Subject
     held = await asyncio.gather(*(hold() for _ in range(10)))
 
     assert sum(held) == 3
+
+
+def cancellable(tenant_id: UUID, ref: str = "call-7") -> Approval:
+    return replace(an_approval(tenant_id), cancel_ref=ref)
+
+
+async def test_a_cancel_abandons_the_waiting_call_and_a_decision_is_then_too_late(
+    subject: Subject,
+) -> None:
+    approval = cancellable(await subject.new_tenant())
+    await subject.store.hold(approval, max_pending=10, now=NOW)
+
+    for _ in range(2):  # a repeated cancel changes nothing
+        await subject.store.cancel(approval.tenant_id, "call-7", NOW)
+
+    assert await subject.store.get(approval.id) == replace(
+        approval, status=ApprovalStatus.ABANDONED, decided_at=NOW, decided_by=GATEWAY,
+        note=CANCELLED_BY_CLIENT,
+    )  # fmt: skip
+    assert await subject.store.decide(approval.id, ApprovalStatus.APPROVED, "ops", NOW) is None
+
+
+async def test_a_cancel_reaches_only_its_own_tenants_call_with_that_ref(subject: Subject) -> None:
+    victim, other = await subject.new_tenant(), await subject.new_tenant()
+    held = [cancellable(victim), cancellable(other, "call-8"), an_approval(other)]
+    for approval in held:
+        await subject.store.hold(approval, max_pending=10, now=NOW)
+
+    await subject.store.cancel(other, "call-7", NOW)
+
+    assert [await subject.store.get(a.id) for a in held] == held
+
+
+async def test_a_cancel_that_overtakes_its_call_still_abandons_it(subject: Subject) -> None:
+    tenant, other = await subject.new_tenant(), await subject.new_tenant()
+    await subject.store.cancel(tenant, "call-7", NOW)
+    await subject.store.cancel(tenant, "call-9", NOW - 2 * CANCEL_REMEMBERED)
+    held = [cancellable(tenant), cancellable(other), cancellable(tenant, "call-9")]
+
+    for approval in held:
+        await subject.store.hold(approval, max_pending=10, now=NOW)
+
+    found = [await subject.store.get(a.id) for a in held]
+    assert [a and a.status.value for a in found] == ["abandoned", "pending", "pending"]
+
+
+async def test_a_cancel_after_the_decision_changes_nothing(subject: Subject) -> None:
+    approval = cancellable(await subject.new_tenant())
+    await subject.store.hold(approval, max_pending=10, now=NOW)
+    approved = await subject.store.decide(approval.id, ApprovalStatus.APPROVED, "ops", NOW)
+
+    await subject.store.cancel(approval.tenant_id, "call-7", NOW)
+
+    assert await subject.store.get(approval.id) == approved
+
+
+async def test_a_cancel_racing_an_approval_leaves_exactly_one_of_them(subject: Subject) -> None:
+    tenant = await subject.new_tenant()
+    for n in range(20):
+        approval = cancellable(tenant, f"call-{n}")
+        await subject.store.hold(approval, max_pending=10, now=NOW)
+
+        approved, _ = await asyncio.gather(
+            subject.store.decide(approval.id, ApprovalStatus.APPROVED, "ops", NOW),
+            subject.store.cancel(tenant, f"call-{n}", NOW),
+        )
+
+        final = await subject.store.get(approval.id)
+        assert final is not None
+        assert final.status is (ApprovalStatus.APPROVED if approved else ApprovalStatus.ABANDONED)
+
+
+async def test_a_cancel_racing_its_own_call_is_never_lost(subject: Subject) -> None:
+    tenant = await subject.new_tenant()
+    for n in range(20):
+        approval = cancellable(tenant, f"call-{n}")
+
+        await asyncio.gather(
+            subject.store.hold(approval, max_pending=10, now=NOW),
+            subject.store.cancel(tenant, f"call-{n}", NOW),
+        )
+
+        final = await subject.store.get(approval.id)
+        assert final is not None and final.status is ApprovalStatus.ABANDONED

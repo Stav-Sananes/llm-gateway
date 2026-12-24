@@ -13,6 +13,7 @@ A failed call is reported as never sent only when that is certain. Anything else
 
 import asyncio
 import logging
+import math
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
@@ -82,13 +83,18 @@ class HttpMcpUpstreams:
         return tools
 
     async def call(
-        self, tenant: Tenant, server: str, tool: str, arguments: Mapping[str, Any]
+        self,
+        tenant: Tenant,
+        server: str,
+        tool: str,
+        arguments: Mapping[str, Any],
+        within_s: float = math.inf,
     ) -> ToolResult:
         url = self._url(server)
         delivery = _Delivery(self._max_response_bytes)
         answer: types.CallToolResult | None = None
         try:
-            with anyio.fail_after(self._timeout_s):
+            with anyio.fail_after(min(self._timeout_s, within_s)):
                 async with self._session(tenant, url, delivery) as session:
                     answer = await _call_tool(session, tool, arguments)
         except Exception as error:

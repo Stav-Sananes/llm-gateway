@@ -17,6 +17,7 @@ import pytest
 from mcp import ClientSession, types
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared._httpx_utils import create_mcp_http_client
+from mcp.shared.exceptions import MCPError
 from pydantic import SecretStr
 from sqlalchemy import select
 
@@ -32,14 +33,14 @@ from harness.fake_mcp import (
 )
 from llm_gateway.audit.log import AuditLog, Verification
 from llm_gateway.cli import main as cli
-from llm_gateway.config import Settings
+from llm_gateway.config import ANSWER_MARGIN_S, Settings
 from llm_gateway.main import build_app, build_engine
 from llm_gateway.storage.audit_store import PostgresAuditStore
 from llm_gateway.storage.tables import approvals as approvals_table
 from llm_gateway.storage.tenant_store import PostgresTenantStore
 from llm_gateway.tenancy.upstream_token import TOKEN_LIFETIME_S
 from tests.support.backing_services import new_api_key
-from tests.support.servers import serving
+from tests.support.servers import serving, silent_local_url
 from tests.support.token_checking import TokenCheckingServer, checking_tokens
 from tests.unit.test_upstream_jwt import GATEWAY, GATEWAY_KEY, new_private_pem, secret_lines
 
@@ -352,8 +353,8 @@ def test_the_configured_result_limit_decides_how_much_of_an_answer_is_read(
     assert "may have run" in told and "response over 67584 bytes" in told  # 2 x 1 KiB + 64 KiB
 
 
-def held_until(settings: Settings, status: str) -> str:
-    """The id of the one held call, once its status is `status`."""
+def held_until(settings: Settings, status: str, count: int = 1) -> list[str]:
+    """The ids of the `count` held calls, once each one's status is `status`."""
 
     async def read() -> list[tuple[str, str]]:
         engine = build_engine(settings)
@@ -368,8 +369,9 @@ def held_until(settings: Settings, status: str) -> str:
 
     deadline = time.monotonic() + APPROVAL_TIMEOUT_S
     while time.monotonic() < deadline:
-        if (rows := asyncio.run(read())) and rows[0][1] == status:
-            return rows[0][0]
+        rows = asyncio.run(read())
+        if [found for _, found in rows] == [status] * count:
+            return [approval_id for approval_id, _ in rows]
         time.sleep(0.05)
     raise AssertionError(f"no held call became {status}: {asyncio.run(read())}")
 
@@ -386,12 +388,89 @@ def test_a_client_that_hangs_up_abandons_its_held_call(
     headers = MCP_HEADERS | {"Authorization": f"Bearer {gateway.api_key}"}
     with contextlib.suppress(httpx.TimeoutException):  # the client gives up and hangs up
         httpx.post(gateway.url, json=call, headers=headers, timeout=0.5)
-    approval_id = held_until(services, "abandoned")
+    [approval_id] = held_until(services, "abandoned")
 
     code, _, err = approvals(capsys, "approve", approval_id, "--by", "dana", "--yes")
 
     assert code == 1 and "already abandoned" in err
     assert gateway.fs.calls == []  # nothing runs for a client that has gone
+
+
+def test_a_client_that_cancels_and_stays_connected_abandons_its_held_calls(
+    gateway: Gateway, services: Settings, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The SDK clients do this on a timeout, and an agent then retries: once, that ran twice.
+    async def gives_up_twice() -> list[tuple[int, str, str]]:
+        headers = {"Authorization": f"Bearer {gateway.api_key}"}
+        async with (
+            create_mcp_http_client(headers=headers) as http_client,
+            streamable_http_client(gateway.url, http_client=http_client) as (read, write),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            for _ in range(2):
+                with pytest.raises(MCPError, match="timed out"):
+                    await session.call_tool("fs__move_file", MOVE, read_timeout_seconds=0.5)
+            ids = await asyncio.to_thread(held_until, services, "abandoned", 2)
+            return [
+                await asyncio.to_thread(approvals, capsys, "approve", i, "--by", "dana", "--yes")
+                for i in ids
+            ]
+
+    for code, _, err in asyncio.run(gives_up_twice()):
+        assert code == 1 and "already abandoned: the client cancelled the call" in err
+    assert gateway.fs.calls == []
+    payloads, verification = audit_trail(services)
+    assert verification.ok
+    ends = [p["details"] for p in payloads if p["action"] == "tool.call.approval"]
+    assert [(e["status"], e["note"]) for e in ends] == [
+        ("abandoned", "the client cancelled the call")
+    ] * 2
+
+
+def test_a_cancel_works_at_another_replica_and_only_for_the_calls_own_tenant(
+    gateway: Gateway, services: Settings
+) -> None:
+    params = {"name": "fs__move_file", "arguments": MOVE}
+    call = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": params}
+    cancel = {
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": {"requestId": 7},
+    }
+    headers = MCP_HEADERS | {"Mcp-Session-Id": "s1", "Authorization": f"Bearer {gateway.api_key}"}
+    globex = headers | {"Authorization": f"Bearer {new_api_key(services, 'globex')}"}
+    with serving(build_app(services)) as replica, ThreadPoolExecutor() as pool:
+        held = pool.submit(httpx.post, gateway.url, json=call, headers=headers, timeout=10)
+        held_until(services, "pending")
+
+        httpx.post(f"{replica}/mcp", json=cancel, headers=globex).raise_for_status()
+        held_until(services, "pending")
+        httpx.post(f"{replica}/mcp", json=cancel, headers=headers).raise_for_status()
+
+        held_until(services, "abandoned")
+        assert "abandoned" in held.result().text
+    assert gateway.fs.calls == []
+
+
+def test_the_client_hears_the_outcome_before_it_would_time_out(services: Settings) -> None:
+    call = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "fs__write_file", "arguments": {"path": "/sandbox/a", "content": "x"}},
+    }
+    client_timeout_s = ANSWER_MARGIN_S + 1  # far less than the 30 s the hung server is allowed
+    with (
+        silent_local_url() as hung,
+        running_gateway(
+            services, mcp_servers={"fs": hung}, mcp_client_timeout_s=client_timeout_s
+        ) as gateway,
+    ):
+        headers = MCP_HEADERS | {"Authorization": f"Bearer {gateway.api_key}"}
+        response = httpx.post(gateway.url, json=call, headers=headers, timeout=client_timeout_s)
+
+    assert "is unavailable" in response.json()["result"]["content"][0]["text"]
 
 
 def test_an_admin_sees_the_whole_call_and_must_confirm_before_it_is_decided(

@@ -7,13 +7,18 @@ from uuid import UUID
 
 import anyio
 
-from llm_gateway.approvals.model import Approval, ApprovalStatus
-from llm_gateway.approvals.ports import ApprovalUnavailableError, TooManyPendingError
+from llm_gateway.approvals.model import CANCELLED_BY_CLIENT, GATEWAY, Approval, ApprovalStatus
+from llm_gateway.approvals.ports import (
+    CANCEL_REMEMBERED,
+    ApprovalUnavailableError,
+    TooManyPendingError,
+)
 
 
 class InMemoryApprovalStore:
     def __init__(self) -> None:
         self.approvals: dict[UUID, Approval] = {}
+        self.cancelled: dict[tuple[UUID, str], datetime] = {}
         self.down = False
         self.held = anyio.Event()  # set once anything is held: a test's cue to decide
 
@@ -28,8 +33,20 @@ class InMemoryApprovalStore:
         ]
         if len(waiting) >= max_pending:
             raise TooManyPendingError(f"{len(waiting)} calls already wait for approval")
+        cancelled_at = self.cancelled.get((approval.tenant_id, approval.cancel_ref or ""))
+        if cancelled_at is not None and cancelled_at > now - CANCEL_REMEMBERED:
+            approval = _cancelled(approval, now)
         self.approvals[approval.id] = approval
         self.held.set()
+
+    async def cancel(self, tenant_id: UUID, cancel_ref: str, at: datetime) -> None:
+        await self._round_trip()
+        self.cancelled[tenant_id, cancel_ref] = at
+        for a in list(self.approvals.values()):
+            if (a.tenant_id, a.cancel_ref, a.status) == (
+                tenant_id, cancel_ref, ApprovalStatus.PENDING
+            ):  # fmt: skip
+                self.approvals[a.id] = _cancelled(a, at)
 
     async def get(self, approval_id: UUID) -> Approval | None:
         await self._round_trip()
@@ -64,3 +81,10 @@ class InMemoryApprovalStore:
         await anyio.lowlevel.checkpoint()  # like a network round trip, yields to the loop
         if self.down:
             raise ApprovalUnavailableError("postgres down")
+
+
+def _cancelled(approval: Approval, at: datetime) -> Approval:
+    return replace(
+        approval, status=ApprovalStatus.ABANDONED, decided_at=at, decided_by=GATEWAY,
+        note=CANCELLED_BY_CLIENT,
+    )  # fmt: skip

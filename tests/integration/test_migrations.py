@@ -106,7 +106,7 @@ async def test_a_database_one_release_behind_is_brought_up_to_date(fresh_postgre
     migrate_to(fresh_postgres, "0004")
 
     assert migrate(fresh_postgres) == Migrated()
-    assert await version(fresh_postgres) == "0005"
+    assert await version(fresh_postgres) == "0006"
 
 
 async def test_a_migration_waiting_for_a_table_lock_gives_up_instead_of_queueing(

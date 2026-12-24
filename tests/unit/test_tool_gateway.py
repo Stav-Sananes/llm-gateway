@@ -1,4 +1,5 @@
 import json
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 from uuid import UUID
@@ -48,6 +49,7 @@ class FakeUpstreams:
     ) -> None:
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
         self.tenants: list[Tenant] = []  # who each call was made for
+        self.within_s: list[float] = []
         self._result = result
         self._failure = failure
         self._servers = servers
@@ -56,12 +58,18 @@ class FakeUpstreams:
         return [ToolSpec("sql", "query", "Run SQL", {"type": "object"})]
 
     async def call(
-        self, tenant: Tenant, server: str, tool: str, arguments: Mapping[str, Any]
+        self,
+        tenant: Tenant,
+        server: str,
+        tool: str,
+        arguments: Mapping[str, Any],
+        within_s: float = math.inf,
     ) -> ToolResult:
         if server not in self._servers:
             raise UnknownToolError(f"no MCP server named {server!r}")
         self.calls.append((server, tool, dict(arguments)))
         self.tenants.append(tenant)
+        self.within_s.append(within_s)
         if self._failure is not None:
             raise self._failure
         return self._result
@@ -326,6 +334,7 @@ async def a_held_call(
     store: InMemoryApprovalStore | None = None,
     max_pending: int = 10,
     audit: InMemoryAuditStore | None = None,
+    limits: ToolLimits | None = None,
 ) -> tuple[ToolResult, FakeUpstreams, list[dict[str, Any]]]:
     """Call a tool that needs approval while an admin approves or rejects it (None: nobody
     decides and the hold times out)."""
@@ -336,7 +345,7 @@ async def a_held_call(
     upstreams, audit = FakeUpstreams(), audit or InMemoryAuditStore()
     gateway = ToolGateway(
         upstreams, FixedPolicy(Decision.REQUIRE_APPROVAL, "fs-move"), AuditLog(audit),
-        hold=hold,
+        limits or ToolLimits(), hold=hold,
     )  # fmt: skip
     result: list[ToolResult] = []
 
@@ -366,6 +375,24 @@ async def test_an_approved_call_runs_after_its_approval_is_audited() -> None:
     ]  # fmt: skip
     approval = audited[1]["details"]
     assert (approval["status"], approval["decided_by"]) == ("approved", "dana")
+
+
+async def test_the_time_spent_waiting_for_approval_is_taken_off_the_calls_time() -> None:
+    held_for_s = 0.1
+
+    class DecidedLate(InMemoryApprovalStore):
+        async def decide(
+            self, approval_id: UUID, status: Any, by: str, at: Any, note: str | None = None
+        ) -> Any:
+            await anyio.sleep(held_for_s)
+            return await super().decide(approval_id, status, by, at, note)
+
+    _, upstreams, _ = await a_held_call(
+        "approve", DecidedLate(), limits=ToolLimits(answer_within_s=10)
+    )
+
+    [within_s] = upstreams.within_s
+    assert 0 < within_s <= 10 - held_for_s
 
 
 async def test_a_rejected_call_never_runs() -> None:

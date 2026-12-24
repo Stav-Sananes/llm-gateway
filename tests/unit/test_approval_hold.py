@@ -154,6 +154,8 @@ async def test_a_store_down_for_the_whole_hold_is_unavailable_never_approved() -
 class LeftAfter:
     """A client that hangs up after `polls` polls."""
 
+    cancel_ref = None
+
     def __init__(self, polls: int) -> None:
         self._polls = polls
 
@@ -170,6 +172,33 @@ async def test_a_client_that_hangs_up_abandons_its_hold() -> None:
 
     assert (approval.status, approval.decided_by) == (ApprovalStatus.ABANDONED, GATEWAY)
     assert world.store.approvals[approval.id].status is ApprovalStatus.ABANDONED
+
+
+class CancelsWith:
+    """A client that stays connected, and may cancel its call."""
+
+    cancel_ref = "call-7"
+
+    def has_left(self) -> bool:
+        return False
+
+
+async def test_a_cancelled_call_stops_waiting_and_the_approver_is_told_why() -> None:
+    world = World()
+    result: list[Approval] = []
+
+    async def wait() -> None:
+        result.append(await world.hold.wait(MOVE, REASONS, CancelsWith()))
+
+    with anyio.fail_after(2):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(wait)
+            parked = await world.held()
+            await world.hold.cancel(MOVE.tenant_id, "call-7")
+
+    assert (result[0].id, result[0].status) == (parked.id, ApprovalStatus.ABANDONED)
+    with pytest.raises(ApprovalNotPendingError, match="abandoned: the client cancelled the call"):
+        await world.desk.approve(parked.id, "dana")
 
 
 async def test_polls_that_fail_for_a_while_do_not_lose_an_approval() -> None:

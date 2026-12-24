@@ -26,9 +26,10 @@ from llm_gateway.authz.cedar_engine import CedarPolicyEngine, load_policies
 from llm_gateway.cache.semantic import CacheBreakers, CacheSettings, SemanticCache
 from llm_gateway.chat.ports import ChatProvider, ProviderSwitches
 from llm_gateway.chat.use_case import NO_SWITCH_RECORDING, ChatCompletions
-from llm_gateway.config import Settings
+from llm_gateway.config import ANSWER_MARGIN_S, Settings
 from llm_gateway.http.admission import Admission, AdmissionLimits, LoopLag
 from llm_gateway.http.app import create_app
+from llm_gateway.http.mcp_cancel import CancelNotices
 from llm_gateway.http.mcp_endpoint import build_mcp_app, build_mcp_server
 from llm_gateway.limits.policies import FailOpenRateLimiter, UnlimitedBudget
 from llm_gateway.limits.ports import RateLimiter, TokenBudget
@@ -282,6 +283,14 @@ def build_app(settings: Settings) -> FastAPI:
     policy = CedarPolicyEngine(load_policies(settings.policy_file))
     audit = AuditLog(PostgresAuditStore(engine))
     switches = AuditedSwitches(audit)
+    hold = ApprovalHold(
+        PostgresApprovalStore(engine),
+        HoldSettings(
+            timeout_s=settings.approval_timeout_s,
+            poll_s=settings.approval_poll_s,
+            max_pending_per_tenant=settings.approval_max_pending_per_tenant,
+        ),
+    )
     tools = ToolGateway(
         HttpMcpUpstreams(
             settings.mcp_servers,
@@ -291,18 +300,18 @@ def build_app(settings: Settings) -> FastAPI:
         ),
         policy,
         audit,
-        ToolLimits(settings.mcp_max_argument_bytes, settings.mcp_max_result_bytes),
-        hold=ApprovalHold(
-            PostgresApprovalStore(engine),
-            HoldSettings(
-                timeout_s=settings.approval_timeout_s,
-                poll_s=settings.approval_poll_s,
-                max_pending_per_tenant=settings.approval_max_pending_per_tenant,
-            ),
+        ToolLimits(
+            settings.mcp_max_argument_bytes,
+            settings.mcp_max_result_bytes,
+            answer_within_s=settings.mcp_client_timeout_s - ANSWER_MARGIN_S,
         ),
+        hold=hold,
     )
-    mcp_server = build_mcp_server(tools, build_mcp_rate_limiter(settings, redis), tool_admission)
-    mcp_app, mcp_sessions = build_mcp_app(mcp_server, authenticator)
+    mcp_limiter = build_mcp_rate_limiter(settings, redis)
+    mcp_server = build_mcp_server(tools, mcp_limiter, tool_admission)
+    mcp_app, mcp_sessions = build_mcp_app(
+        mcp_server, authenticator, CancelNotices(hold, mcp_limiter)
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:

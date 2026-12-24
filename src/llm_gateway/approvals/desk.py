@@ -51,5 +51,8 @@ class ApprovalDesk:
         decided = await self._store.decide(approval_id, status, by, now, note)
         if decided is None:
             current = await self.show(approval_id)
-            raise ApprovalNotPendingError(f"approval {approval_id} is already {current.status}")
+            why = f": {current.note}" if current.decided_by == GATEWAY and current.note else ""
+            raise ApprovalNotPendingError(
+                f"approval {approval_id} is already {current.status}{why}"
+            )
         return decided

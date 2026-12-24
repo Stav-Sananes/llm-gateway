@@ -112,12 +112,24 @@ approvals = Table(
     Column("decided_at", DateTime(timezone=True)),
     Column("decided_by", Text),
     Column("note", Text),
+    Column("cancel_ref", Text),  # a digest: the client's session and request id
     CheckConstraint(
         "status IN ('pending', 'approved', 'rejected', 'expired', 'abandoned')",
         name="ck_approvals_status_known",
     ),
     # What's waiting, per tenant: the hold's limit and the admin's list.
     Index("ix_approvals_status_tenant_id", "status", "tenant_id"),
+)
+
+# Cancels that found no waiting call, because they may have overtaken it. A tenant's old rows
+# are deleted by its next such cancel.
+cancelled_calls = Table(
+    "cancelled_calls",
+    metadata,
+    Column("tenant_id", Uuid, ForeignKey("tenants.id"), nullable=False),
+    Column("cancel_ref", Text, nullable=False),
+    Column("cancelled_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("tenant_id", "cancel_ref"),
 )
 
 # One row per upstream tool, shared by all tenants: the definition a human approved, and the
