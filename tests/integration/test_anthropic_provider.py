@@ -302,10 +302,12 @@ async def test_no_free_connection_is_the_gateway_busy_not_anthropic_down() -> No
     settings = Settings(
         anthropic_api_key=SecretStr("sk-test"),
         upstream_max_connections=1,
-        upstream_connect_timeout_s=0.05,  # also the pool wait
+        # Also the pool wait. Half a second, because the first call must connect within it on a
+        # busy machine too, and shorter than that call's answer takes.
+        upstream_connect_timeout_s=0.5,
     )
     errors: list[Exception] = []
-    with serving(create_fake_anthropic(FakeAnthropicScript(token_delay_s=0.3))) as url:
+    with serving(create_fake_anthropic(FakeAnthropicScript(token_delay_s=0.5))) as url:
         client = build_anthropic_client(settings.model_copy(update={"anthropic_base_url": url}))
         assert client is not None
         provider = AnthropicProvider(client, default_max_tokens=4096)
