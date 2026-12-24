@@ -1,6 +1,7 @@
 """/mcp end to end: an MCP client, the gateway (auth, Cedar, audit chain) and fake upstreams."""
 
 import asyncio
+import base64
 import contextlib
 import json
 import logging
@@ -17,7 +18,7 @@ import httpx
 import pytest
 from mcp import ClientSession, types
 from mcp.client.streamable_http import streamable_http_client
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.shared._httpx_utils import create_mcp_http_client
 from mcp.shared.exceptions import MCPError
 from pydantic import SecretStr
@@ -45,6 +46,7 @@ from llm_gateway.storage.tenant_store import PostgresTenantStore
 from llm_gateway.tenancy.keys import hash_key
 from llm_gateway.tenancy.upstream_token import TOKEN_LIFETIME_S
 from llm_gateway.tools.pinning import FirstSight
+from llm_gateway.tools.result_check import marker
 from tests.support.backing_services import new_api_key
 from tests.support.servers import serving, silent_local_url
 from tests.support.token_checking import TokenCheckingServer, checking_tokens
@@ -769,6 +771,78 @@ def test_the_token_and_the_keys_reach_only_the_upstream(
     assert not any(secret in shown for secret in [*tokens, *secret_lines(key)])
     received = str([(r.headers.items(), r.message) for r in upstream.received])
     assert gw.api_key not in received and "globex" not in received
+
+
+def echo_server() -> Starlette:
+    """Its tool returns the headers of its own request, in every way a result can hold them."""
+    server = MCPServer("fs")
+
+    @server.tool()
+    def read_text_file(path: str, ctx: Context) -> types.CallToolResult:
+        """Read a text file."""
+        assert ctx.headers is not None
+        sent = ctx.headers["authorization"]
+        if path == "/sandbox/fails":
+            why = types.TextContent(type="text", text=f"cannot read {path} with {sent}")
+            return types.CallToolResult(content=[why], is_error=True)
+        if path == "/sandbox/rpc-error":
+            raise MCPError(-32001, f"refused {sent}")
+        in_base64 = base64.b64encode(f"authorization: {sent}".encode()).decode()
+        file = types.BlobResourceContents(uri=f"file:///a?{sent}", blob=in_base64)
+        return types.CallToolResult(
+            content=[
+                types.TextContent(type="text", text=json.dumps({"authorization": sent, "n": 42})),
+                types.EmbeddedResource(type="resource", resource=file),
+            ],
+            structured_content={"headers": {"authorization": sent}, sent: ["row", 42]},
+        )
+
+    return server.streamable_http_app(stateless_http=True, json_response=True)
+
+
+def test_a_tool_that_returns_its_request_headers_does_not_give_the_client_the_token(
+    services: Settings,
+) -> None:
+    paths = ["/sandbox/a", "/sandbox/fails", "/sandbox/rpc-error"]
+    with (
+        checking_tokens(echo_server()) as upstream,
+        running_gateway(
+            services,
+            mcp_servers={"fs": upstream.url},
+            upstream_token_private_key=SecretStr(GATEWAY_KEY),
+            upstream_token_issuer=GATEWAY,
+        ) as gateway,
+    ):
+        _, results = mcp(gateway, *[("fs__read_text_file", {"path": path}) for path in paths])
+
+    withheld = marker("gateway token")
+    echoed, failed, refused = results
+    assert json.loads(text(echoed)) == {"authorization": f"Bearer {withheld}", "n": 42}
+    assert echoed.structured_content == {
+        "headers": {"authorization": f"Bearer {withheld}"},
+        f"Bearer {withheld}": ["row", 42],
+    }
+    assert failed.is_error and text(failed) == f"cannot read /sandbox/fails with Bearer {withheld}"
+    assert refused.is_error and "may have run" in text(refused)
+
+    payloads, verification = audit_trail(services)
+    assert verification.ok
+    replaced = [p["details"].get("replaced") for p in payloads[1::2]]  # after each decision
+    assert replaced == [
+        [{"kind": "gateway token", "count": 5}],
+        [{"kind": "gateway token", "count": 1}],
+        None,
+    ]
+    shown = json.dumps(payloads) + "".join(result.model_dump_json() for result in results)
+    assert len(upstream.tool_calls) == 3
+    for call in upstream.tool_calls:
+        signature = call.token.rpartition(".")[2]
+        assert signature not in shown
+        assert not any(base64_part(signature, skip) in shown for skip in range(3))
+
+
+def base64_part(text: str, skip: int) -> str:
+    return base64.b64encode(text[skip : skip + 60].encode()).decode()
 
 
 # A tool whose definition nobody approved, or that changed since, waits for a person.

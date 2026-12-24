@@ -23,8 +23,9 @@ MCP client ──POST /mcp (Streamable HTTP, Bearer gw_…)──► _BearerAuth
            REQUIRE_APPROVAL  → the approval hold (12), then the definition, policy, key and client are checked again
            ALLOW             → HttpMcpUpstreams.call ─► upstream MCP server
                                  with a new signed token: this tenant, this server, 60 seconds
+                                 check_result: credentials in the result → "[… withheld by llm-gateway]"
                                  AuditLog.record("tool.call.completed", is_error, result size + SHA-256,
-                                                 withheld)   result over 1 MiB → withheld, error result
+                                                 withheld, replaced)   result over 1 MiB → withheld, error result
                                  or "tool.call.failed" (never sent) → error result "<tool> is unavailable.
                                                  The call was not sent."
                                  or "tool.call.outcome_unknown" (may_have_run) → error result
@@ -48,7 +49,7 @@ MCP client ──POST /mcp (Streamable HTTP, Bearer gw_…)──► _BearerAuth
 | **Stop reading a response at twice the result limit plus 64 KiB** (2 MiB + 64 KiB by default; `providers/response_limit.py`). It counts every response of a session, event streams too, both as sent and after decompression. A cut-off call "may have run", with the cause `response over N bytes`. A cut-off listing leaves the server out. | The 1 MiB check above needs the whole result in memory first, and 200 MB of JSON killed the process. Twice, because servers often send a result as content and again as structured content. 64 KiB is for the JSON-RPC and event-stream wrapping. So a result a little over its limit still arrives, and is withheld with its exact size on the chain. | A setting of its own: it would have to follow the result limit anyway. Counting only decompressed bytes: a gzip decoder keeps whatever follows the end of its data. |
 | **Refuse a response that is compressed more than once** (cause: `StackedEncodingsError`). | The size between the two layers can't be counted, and it can be huge while both ends are small. No normal server does this. | Decoding layer by layer ourselves. |
 | **`/mcp` takes POST only.** | In stateless JSON mode GET (a server-to-client SSE stream) and DELETE (end a session) serve nothing, and each open GET stream held a task forever. | The SDK's GET/POST/DELETE. |
-| **Audit the result's size and SHA-256, not the result.** | Results can be large or sensitive (query rows). The digest still proves later what was returned, if the result is kept elsewhere. | Storing results in the chain: the chain becomes a data store full of customer data. |
+| **Audit the result's size and SHA-256, not the result.** They always cover what the server sent, also when the client got less. | Results can be large or sensitive (query rows). The digest still proves later what the server sent, if that is kept elsewhere. It has one meaning: with `withheld: false` and an empty `replaced` it is also what the client got. | Storing results in the chain: the chain becomes a data store full of customer data. |
 | **Denials are tool results with `isError`**, not protocol errors. | MCP clients (and the models driving them) read the reason and can adapt; a protocol error looks like a broken server. | JSON-RPC errors. |
 | **Stateless Streamable HTTP with JSON responses.** | Any replica can serve any request; no sticky sessions, no session store. The `Mcp-Session-Id` in the answer to `initialize` is only a name that tells one client's cancels from another's (12). | Stateful sessions: a replica restart drops every client. |
 | **Bearer auth in an ASGI layer in front of the SDK**, same keys and cache as the chat API. | One identity for both front doors; unauthenticated requests never reach MCP parsing. | Per-handler auth: easy to forget on a new method. |
@@ -123,6 +124,26 @@ Every `tool.call.decided` has `definition_sha256` and `definition_approved_by`. 
 
 Approving a definition writes `tool.definition.approving` before and `tool.definition.approved` after, with the hash and who did it. It holds for every tenant, so it goes on a chain of its own, owned by a tenant named `_operators` that is created with the first approval: `llm-gateway audit verify _operators`. An `approving` with no `approved` after it means that the approval was refused or interrupted.
 
+## Credentials in results
+
+A tool can return the headers of its own request, and with them the token that the gateway sent (above). With it, a client could call the server directly for a minute, past the policy and the audit chain. So every result is searched before the client gets it (`tools/result_check.py`), error results too, in all content blocks and in structured content, values and object keys.
+
+| Kind | How it is found |
+|---|---|
+| `gateway token` | The gateway knows the token it sent with this call, so this is an exact match: anywhere in a text, also in JSON inside a string, URL-encoded (a JWT looks the same then), and in unbroken base64. |
+| `private key` | A PEM or PGP private key block, also one that is cut off, or inside a JSON string. |
+| `JWT` | Three parts, the first two starting with `eyJ`. Finds the gateway's other tokens too, for example the one for the definition check. |
+| `API key` | This gateway's own keys, and those of Anthropic, OpenAI, GitHub, GitLab, Slack, Stripe, npm and Google, by prefix and length. |
+
+- **What the client sees:** `[gateway token withheld by llm-gateway]` in place of the value. The rest stays as it was. In base64 the marker is in base64 too, so the data still decodes, and the marker shows after decoding.
+- **On the chain:** `replaced` in `tool.call.completed`, for example `[{"kind": "gateway token", "count": 2}]`, never the value. `[]` means that the check ran and found nothing. A result that is withheld as a whole has no `replaced`, because it was not searched.
+- **A call that "may have run"** gives the client no text from the server at all, only error types and codes.
+- **A server can write the marker itself.** That gains it nothing. The marker gives no permission and asks for nothing, so all it can claim is that a value is missing, and a server can leave out a value anyway. What was really replaced is on the chain, which the server can't write to. Nobody should treat text in a result as the gateway's word, with a marker or without.
+- **Left out, because they hit too much ordinary text:** `Bearer …` and `password=…` (code and documentation), logins in URLs (example addresses), and AWS secret keys (any 40 base64 characters, which includes hashes). An AWS access key id alone is not a secret. The formats above had no false alarm in about 90 MB of source code, 13 MB of rows with hashes and UUIDs, and 700 MB of base64.
+- **Cost:** the search runs in a worker thread and in linear time. The worst 1 MiB result found (a quarter of a million empty lists) takes about 70 ms alone, and made a call in a running gateway about 200 ms slower. No single step holds up the event loop for more than about 16 ms.
+
+**What this can't stop.** It catches a tool that leaks by mistake. It does not detect prompt injection in a result. And it can't stop a server that wants to pass a secret on: reversed, in two halves, in hex or in base64 with line breaks, the token gets through. Such a server has the token anyway, and can use it or send it wherever it likes.
+
 ## Configuration
 
 ```bash
@@ -182,7 +203,8 @@ The MCP rate limit has its own bucket, apart from the chat limit (04), and like 
 - **DNS-rebinding protection is off** in the SDK's transport (`security_settings=None`). Bearer auth already blocks a browser without the key; set allowed hosts in the deploy config (step 10).
 - **An upstream's JSON-RPC error reaches the client as a code only**, reported as "may have run". The SDK uses the same error type for errors it makes up itself (a bad status, a cut stream), so the two can't be told apart.
 - **A token can be used twice** until it expires, by anyone who can read the traffic, at the same server and for the same tenant. Use TLS outside one machine. A server can remember token ids, but only on the tool call, because one operation sends its token several times. The demo server does.
-- **A tool that returns its own request headers gives the client the token.** That client could then call the server directly for a minute, as its own tenant, past the policy and the audit chain. Don't put such a tool behind the gateway.
+- **A result is searched for known credentials only.** The token of the call is found as it is and in simple encodings. In any other form it reaches the client, who could then call the server directly for a minute, as its own tenant, past the policy and the audit chain. See "Credentials in results".
+- **A result that is meant to hold a credential loses it**, for example from a tool that creates access tokens. There is no exception per tool yet.
 - **Only tools**: resources, prompts and sampling from upstream servers aren't aggregated.
 - **Demo servers** (the SQL server in a read-only transaction, the filesystem server confined to `/sandbox`) and their Compose wiring come with the demo in step 10; tests use fake servers in `harness/fake_mcp.py`.
 

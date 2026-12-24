@@ -111,6 +111,7 @@ class HttpMcpUpstreams:
             ),
             is_error=answer.is_error,
             structured_content=answer.structured_content,
+            sent_token=delivery.sent_token,
         )
 
     async def tools_of(
@@ -143,6 +144,7 @@ class HttpMcpUpstreams:
     ) -> AsyncIterator[ClientSession]:
         # Made here and not earlier: a call can wait almost a token's lifetime for approval.
         token = self._tokens.issue(tenant, url) if self._tokens else None
+        delivery.sent_token = token
         headers = {"Authorization": f"Bearer {token}"} if token else None
         timeout = httpx2.Timeout(self._timeout_s, connect=min(self._timeout_s, 2.0))
         async with (
@@ -203,6 +205,7 @@ class _Delivery:
 
     def __init__(self, max_response_bytes: int) -> None:
         self.may_have_begun = False
+        self.sent_token: str | None = None
         self._max_response_bytes = max_response_bytes
         self._cut_off = False
         self._refused_with: int | None = None

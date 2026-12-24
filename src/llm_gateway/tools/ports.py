@@ -33,6 +33,7 @@ class UpstreamServers(Protocol):
         within_s: float = math.inf,
     ) -> ToolResult:
         """The server's answer, if one arrived in `within_s` and the server's own time limit.
+        It is as the server sent it, with the token that the server was sent in `sent_token`.
 
         Raises UnknownToolError (no such server) or UpstreamUnavailableError only when the call
         was certainly not sent, and OutcomeUnknownError whenever it may have run. Their messages

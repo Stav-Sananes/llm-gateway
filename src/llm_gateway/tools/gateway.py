@@ -8,6 +8,8 @@
               └► rejected / expired → refusal
         └► allowed → upstream ─► audit the outcome
 
+A result goes to the client without the credentials found in it (result_check.py).
+
 The decision is written to the audit chain *before* the call runs; if that write fails, the
 call doesn't run and the client gets an error result. Once the call has been sent, the client
 hears what is known about it even if the outcome can't be audited: reporting a failure would
@@ -53,6 +55,7 @@ from llm_gateway.tools.model import (
     split_qualified_name,
 )
 from llm_gateway.tools.ports import UpstreamServers
+from llm_gateway.tools.result_check import check_result
 
 logger = logging.getLogger(__name__)
 
@@ -224,14 +227,18 @@ class ToolGateway:
                 f"{call.qualified_name} may have run: the call was sent, but no usable answer "
                 f"came back ({error}). Check whether it took effect before calling it again."
             )
-        fingerprint = result_fingerprint(result)
+        fingerprint = result_fingerprint(result)  # of what the server sent, always
         withheld = fingerprint["result_bytes"] > self._limits.max_result_bytes
-        await self._record_outcome(
-            tenant,
-            call,
-            "tool.call.completed",
-            {"is_error": result.is_error, "withheld": withheld} | fingerprint,
-        )
+        outcome = {"is_error": result.is_error, "withheld": withheld} | fingerprint
+        if not withheld:
+            # Off the event loop: a large result takes a while.
+            checked = await anyio.to_thread.run_sync(check_result, result)
+            result = checked.result
+            # A list: the chain's redaction would hide a count under a key like "gateway token".
+            outcome["replaced"] = [
+                {"kind": kind, "count": count} for kind, count in checked.replaced.items()
+            ]
+        await self._record_outcome(tenant, call, "tool.call.completed", outcome)
         if withheld:
             return ToolResult.error(
                 f"{call.qualified_name} returned {fingerprint['result_bytes']} bytes; "

@@ -13,6 +13,7 @@ from llm_gateway.audit.log import AuditLog
 from llm_gateway.audit.ports import AuditUnavailableError
 from llm_gateway.audit.redaction import REDACTED
 from llm_gateway.policy.model import Decision, PolicyDecision, ToolCall
+from llm_gateway.tenancy.keys import issue_key
 from llm_gateway.tenancy.model import Tenant
 from llm_gateway.tools.definition_check import DefinitionCheck
 from llm_gateway.tools.gateway import (
@@ -30,6 +31,7 @@ from llm_gateway.tools.model import (
     UpstreamUnavailableError,
 )
 from llm_gateway.tools.pinning import FirstSight, PinStore, definition_of
+from llm_gateway.tools.result_check import marker
 from tests.support.approvals import FakeCaller, InMemoryApprovalStore
 from tests.support.in_memory_audit_store import InMemoryAuditStore
 from tests.support.in_memory_pin_store import InMemoryPinStore
@@ -172,6 +174,7 @@ async def test_an_allowed_call_is_forwarded_and_audited_before_and_after() -> No
         "tool": "sql__query",
         "is_error": False,
         "withheld": False,
+        "replaced": [],
     } | result_fingerprint(OK)
 
 
@@ -287,6 +290,45 @@ async def test_an_oversized_result_is_withheld_but_fingerprinted() -> None:
     _, completed = await actions(store)
     assert completed["details"]["withheld"] is True
     assert completed["details"]["result_sha256"] == result_fingerprint(big)["result_sha256"]
+    assert "replaced" not in completed["details"]  # nobody looked
+
+
+async def test_a_credential_in_a_result_is_replaced_and_the_chain_says_so() -> None:
+    token, key = "made-up-token-" * 10, issue_key().plaintext
+    leaky = ToolResult(
+        ({"type": "text", "text": f"Bearer {token}, {token}"},),
+        is_error=True,
+        structured_content={"key": key, "row": 42},
+        sent_token=token,
+    )
+    gateway, _, store = a_gateway(FixedPolicy(Decision.ALLOW), FakeUpstreams(leaky))
+
+    result = await gateway.call(ACME, "sql__query", {"sql": "SELECT 1"})
+
+    ours = marker("gateway token")
+    assert result == ToolResult(
+        ({"type": "text", "text": f"Bearer {ours}, {ours}"},),
+        is_error=True,
+        structured_content={"key": marker("API key"), "row": 42},
+    )
+    _, completed = await actions(store)
+    assert completed["details"] == {
+        "tool": "sql__query",
+        "is_error": True,
+        "withheld": False,
+        "replaced": [{"kind": "gateway token", "count": 2}, {"kind": "API key", "count": 1}],
+    } | result_fingerprint(leaky)  # the size and hash of what the server sent
+    assert token not in str(completed) and key not in str(completed)
+
+
+async def test_a_credential_is_replaced_even_if_the_outcome_cannot_be_audited() -> None:
+    leaky = ToolResult(({"type": "text", "text": issue_key().plaintext},))
+    store = BrokenAuditStore(works_for=1)
+    gateway, _, _ = a_gateway(FixedPolicy(Decision.ALLOW), FakeUpstreams(leaky), store)
+
+    result = await gateway.call(ACME, "sql__query", {"sql": "SELECT 1"})
+
+    assert result.content[0]["text"] == marker("API key")
 
 
 NEVER_SENT = UpstreamUnavailableError("fs: ConnectError")

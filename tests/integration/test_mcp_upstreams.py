@@ -418,6 +418,18 @@ async def test_every_request_of_an_operation_carries_one_token_for_the_tenant() 
     assert listing[0].token != call[0].token
 
 
+async def test_the_answer_comes_with_the_token_that_its_server_was_sent() -> None:
+    # So that the gateway can look for it in the answer.
+    with checking_tokens(create_fake_sql_server(McpCallLog())) as sql:
+        result = await HttpMcpUpstreams({"sql": sql.url}, 5, TOKENS).call(
+            ACME, "sql", "query", SELECT
+        )
+
+    [call] = sql.tool_calls
+    assert result.sent_token == call.token
+    assert call.token not in repr(result)
+
+
 async def test_a_token_for_one_server_is_refused_by_another() -> None:
     log = McpCallLog()
     with (

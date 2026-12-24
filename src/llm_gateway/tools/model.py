@@ -30,6 +30,10 @@ class ToolResult:
     content: Sequence[Mapping[str, Any]]
     is_error: bool = False
     structured_content: Mapping[str, Any] | None = field(default=None)
+    # The token that went to the server with this call, so that the result can be searched for
+    # it. Never for the client: check_result() takes it off. Not in repr(), so not in a log,
+    # and not part of what the server said, so two equal answers stay equal.
+    sent_token: str | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def error(cls, message: str) -> "ToolResult":
