@@ -4,8 +4,10 @@ from llm_gateway.policy.facts import (
     UNQUALIFIED_SCHEMA,
     UnsafeArgumentError,
     derive_facts,
+    judged_paths,
     normalized_path,
     sql_facts,
+    unjudged_arguments,
 )
 
 
@@ -139,3 +141,22 @@ def test_sql_a_policy_can_not_trust_is_unparsed(arguments: dict[str, object]) ->
 def test_sql_facts_appear_only_for_sql_arguments() -> None:
     assert "sql" in derive_facts({"query": "SELECT 1"})
     assert "sql" not in derive_facts({"path": "/x"})
+
+
+def test_a_person_can_be_shown_each_judged_path_with_the_argument_it_came_from() -> None:
+    arguments = {"paths": ["/a/../b", "/c"], "source": "/d//e", "content": "/not/a/path"}
+
+    assert judged_paths(arguments) == [("paths", "/b"), ("paths", "/c"), ("source", "/d/e")]
+
+
+def test_arguments_that_give_no_facts_are_named() -> None:
+    arguments = {
+        "path": "/a",
+        "files": ["/a", {"path": "/b"}],
+        "source": 7,
+        "sql": "SELECT 1",
+        "query": None,
+        "file_path": "/etc/passwd",
+    }
+
+    assert unjudged_arguments(arguments) == ["files", "source", "query", "file_path"]

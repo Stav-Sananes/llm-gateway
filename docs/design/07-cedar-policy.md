@@ -119,7 +119,13 @@ It shows one step at a time, so a chain of views appears as its links. It cannot
 - **SELECT is not the same as harmless**, even with known functions only: a heavy join can still hurt. The demo SQL server (step 10) must run every query in a `READ ONLY` transaction with a statement timeout, as a role without `dblink`, `lo_*` or `pg_read_*`; policy is one layer, not the only one.
 - **The `schemas` fact is about names only.** A view can reach further, see the section above.
 - **No Cedar schema validation** yet: a typo in an attribute name becomes a runtime evaluation error (which denies), not a startup error.
-- **Path facts only for known argument names** (`path`, `paths`, `file`, `files`, `source`, `destination`, …). A write tool whose path argument has another name is denied (no path to check); a read tool is not, so a server with unusual names needs its own policy or a new name in `policy/facts.py`.
+- **Path facts only for known argument names** (`path`, `paths`, `file`, `files`, `source`, `destination`, …). A write tool whose path argument has another name is denied (no path to check), and a caller can't add a `path` of its own to get past that, because arguments the tool doesn't declare are refused (08). A read tool with an unusual name is not denied, so such a server needs its own policy or a new name in `policy/facts.py`.
+- **A declared argument can still go unjudged**, and the gateway can't tell what it means. Three cases:
+  - A tool that declares both `path` and `file_path`. The rules judge `path`, and only the server knows which one it uses.
+  - A path or SQL inside another value, such as `{"options": {"path": …}}`.
+  - A known path argument whose value isn't a string or a list of strings.
+
+  Look for these when you approve a tool's definition, and write a policy for that tool that checks `context.arguments` or forbids it. For a call that waits for approval, the prompt names such arguments (12).
 - Symlinks inside `/sandbox` pointing outside it are the filesystem server's job to refuse; normalization is purely textual.
 
 ## Interview questions to be ready for

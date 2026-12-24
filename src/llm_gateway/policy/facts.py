@@ -50,7 +50,7 @@ class UnsafeArgumentError(ValueError):
 
 
 def derive_facts(arguments: Mapping[str, Any]) -> dict[str, Any]:
-    every_path = _every_path(arguments)
+    every_path = [path for _, path in judged_paths(arguments)]
     facts: dict[str, Any] = {
         "paths": _paths(arguments),
         "path_count": len(every_path),
@@ -93,15 +93,33 @@ def sql_facts(sql: str) -> dict[str, Any]:
     }
 
 
-def _every_path(arguments: Mapping[str, Any]) -> list[str]:
-    """Every path in every path argument, single or listed, normalized."""
-    found: list[str] = []
-    for key, value in arguments.items():
-        if key not in PATH_ARGUMENTS:
-            continue
-        values = value if isinstance(value, list | tuple) else [value]
-        found.extend(normalized_path(v) for v in values if isinstance(v, str))
-    return found
+def judged_paths(arguments: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """Every path in every path argument, single or listed, normalized, with the argument's name.
+
+    Raises UnsafeArgumentError."""
+    return [
+        (name, normalized_path(value))
+        for name, given in arguments.items()
+        if name in PATH_ARGUMENTS
+        for value in _listed(given)
+        if isinstance(value, str)
+    ]
+
+
+def unjudged_arguments(arguments: Mapping[str, Any]) -> list[str]:
+    """The arguments that give no facts, or not for their whole value: only a rule about the
+    raw arguments sees those."""
+    return [name for name, value in arguments.items() if not _gives_facts(name, value)]
+
+
+def _gives_facts(name: str, value: Any) -> bool:
+    if name in SQL_ARGUMENTS:
+        return isinstance(value, str)
+    return name in PATH_ARGUMENTS and all(isinstance(v, str) for v in _listed(value))
+
+
+def _listed(value: Any) -> list[Any] | tuple[Any, ...]:
+    return value if isinstance(value, list | tuple) else [value]
 
 
 def _root(path: str) -> str:

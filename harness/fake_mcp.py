@@ -204,7 +204,8 @@ class _TroubledHandler(BaseHTTPRequestHandler):
             else {"type": "integer"}
         )
         output_schema = {"type": "object", "properties": {"n": field_schema}}
-        tool = {"name": "write_file", "inputSchema": {"type": "object"}}
+        input_schema = {"type": "object", "properties": {"path": {}, "content": {}}}
+        tool = {"name": "write_file", "inputSchema": input_schema}
         self._answer(message, {"result": {"tools": [tool | {"outputSchema": output_schema}]}})
 
     def _call_tool(self, message: dict[str, Any]) -> None:

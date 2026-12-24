@@ -147,3 +147,45 @@ def test_a_pin_approves_only_the_definition_it_holds_as_approved() -> None:
     assert not pin.approves(changed)
     assert not ToolPin("fs", "read", pending=reviewed).approves(reviewed)
     assert not pin.approves(ToolDefinition("other", "read", reviewed.canonical))
+
+
+FREE_FORM: dict[str, dict[str, Any]] = {
+    "says nothing about extra arguments": {},
+    "allows any extra argument": {"additionalProperties": True},
+    "allows extra arguments of one type": {"additionalProperties": {"type": "string"}},
+    "allows extra arguments by pattern": {"patternProperties": {"^(a+)+$": {}, "extra": {}}},
+    "names more in allOf": {"allOf": [{"properties": {"extra": {}}}]},
+    "names more in anyOf": {"anyOf": [{"properties": {"extra": {}}}]},
+    "names more behind a $ref": {
+        "$ref": "#/$defs/More",
+        "$defs": {"More": {"properties": {"extra": {}}}},
+    },
+    "requires what it does not declare": {"required": ["extra"]},
+    "forbids an argument by name": {"properties": {"path": {}, "limit": {}, "extra": False}},
+    "forbids an argument the way zod does": {
+        "properties": {"path": {}, "limit": {}, "extra": {"not": {}}}
+    },
+}
+
+
+@pytest.mark.parametrize("more", FREE_FORM.values(), ids=FREE_FORM.keys())
+def test_only_the_names_in_the_schemas_own_properties_are_declared(more: dict[str, Any]) -> None:
+    assert definition_of(a_tool(schema=SCHEMA | more)).argument_names == {"path", "limit"}
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {},
+        {"type": "object"},
+        {"type": "object", "additionalProperties": True},
+        {"$ref": "#/$defs/A", "$defs": {"A": {"properties": {"path": {}}}}},
+        {"oneOf": [{"properties": {"path": {}}}]},
+        {"properties": ["path"]},
+        {"properties": None},
+    ],
+)
+def test_a_schema_without_properties_of_its_own_declares_no_arguments(
+    schema: dict[str, Any],
+) -> None:
+    assert definition_of(a_tool(schema=schema)).argument_names == frozenset()

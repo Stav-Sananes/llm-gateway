@@ -4,7 +4,9 @@ import argparse
 import asyncio
 import getpass
 import json
+import shutil
 import sys
+from collections.abc import Iterator
 from uuid import UUID
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -15,9 +17,22 @@ from llm_gateway.approvals.model import Approval
 from llm_gateway.approvals.ports import ApprovalUnavailableError
 from llm_gateway.config import Settings
 from llm_gateway.main import build_engine
+from llm_gateway.policy.facts import (
+    UnsafeArgumentError,
+    derive_facts,
+    judged_paths,
+    unjudged_arguments,
+)
 from llm_gateway.storage.approval_store import PostgresApprovalStore
 
 _SHOWN_ARGUMENT_CHARS = 120
+
+# What the policy judged comes last, and stays short whatever the client sent.
+_SHOWN_PATHS = 10
+_FACT_HEAD_CHARS, _FACT_TAIL_CHARS = 120, 60
+# Only the gateway's own rows start with "|": the call's rows start with a space or a brace.
+_FACT, _FACT_CONTINUED, _CALL_CONTINUED = "| ", "|     ", "    ... "
+_MIN_ROW_CHARS, _MAX_ROW_CHARS = 40, 100  # a terminal outside this counts as the nearest
 
 
 def add_commands(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
@@ -98,6 +113,49 @@ def _summary(approval: Approval) -> str:
 
 
 def _details(approval: Approval) -> str:
+    """The whole call, then what the policy judged: next to the question, so that nothing in the
+    call can push it off the screen."""
+    call = [row for line in _call(approval).splitlines() for row in _folded(line, _CALL_CONTINUED)]
+    facts = [row for fact in _judged(approval) for row in _folded(_FACT + fact, _FACT_CONTINUED)]
+    return "\n".join([*call, "", "What the policy judged:", *facts])
+
+
+def _judged(approval: Approval) -> Iterator[str]:
+    """Derived again from the stored arguments, by the code that the policy engine uses."""
+    shown = {"tool": approval.tool, "tenant": approval.tenant_name}
+    try:
+        facts = derive_facts(approval.arguments)
+        paths = judged_paths(approval.arguments)
+    except UnsafeArgumentError as error:  # held by a gateway with other rules than ours
+        facts, paths = {"can't be judged": str(error)}, []
+    facts.pop("paths", None)  # `paths` has these, and the listed ones too
+    sql = {f"sql.{name}": value for name, value in facts.pop("sql", {}).items()}
+    unjudged = unjudged_arguments(approval.arguments)
+    not_checked = {"not checked as a path or as SQL": unjudged} if unjudged else {}
+    named = [*(shown | sql | not_checked | facts).items(), *paths[:_SHOWN_PATHS]]
+    texts = [(name, json.dumps(value)) for name, value in named]
+    yield from (f"{name}: {_shortened(text)}" for name, text in texts)
+    if len(paths) > _SHOWN_PATHS or any(_shortened(text) != text for _, text in texts):
+        yield "INCOMPLETE: not everything fits here. Read the whole call above."
+
+
+def _shortened(text: str) -> str:
+    cut = len(text) - _FACT_HEAD_CHARS - _FACT_TAIL_CHARS
+    if cut <= 0:
+        return text
+    return f"{text[:_FACT_HEAD_CHARS]} [... {cut} characters ...] {text[-_FACT_TAIL_CHARS:]}"
+
+
+def _folded(line: str, continued: str) -> Iterator[str]:
+    """Folded here, because a terminal would start a wrapped row with the client's text."""
+    width = min(max(shutil.get_terminal_size().columns, _MIN_ROW_CHARS), _MAX_ROW_CHARS)
+    yield line[:width]
+    step = width - len(continued)
+    for start in range(width, len(line), step):
+        yield continued + line[start : start + step]
+
+
+def _call(approval: Approval) -> str:
     return json.dumps(
         {
             "id": str(approval.id),

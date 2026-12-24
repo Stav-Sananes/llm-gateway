@@ -38,9 +38,16 @@ pytestmark = pytest.mark.anyio
 
 ACME = Tenant(UUID(int=1), "acme")
 OK = ToolResult(content=({"type": "text", "text": "done"},))
-QUERY = ToolSpec("sql", "query", "Run SQL", {"type": "object"})
-WRITE_FILE = ToolSpec("fs", "write_file", "Write a file.", {"type": "object"})
-MOVE_FILE = ToolSpec("fs", "move_file", "Move a file.", {"type": "object"})
+
+
+def taking(*arguments: str) -> dict[str, Any]:
+    """An input schema that declares these arguments."""
+    return {"type": "object", "properties": {name: {"type": "string"} for name in arguments}}
+
+
+QUERY = ToolSpec("sql", "query", "Run SQL", taking("sql", "password"))
+WRITE_FILE = ToolSpec("fs", "write_file", "Write a file.", taking("path", "content"))
+MOVE_FILE = ToolSpec("fs", "move_file", "Move a file.", taking("source", "destination"))
 
 
 class FakeUpstreams:

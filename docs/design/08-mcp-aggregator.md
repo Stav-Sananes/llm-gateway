@@ -18,6 +18,7 @@ MCP client ──POST /mcp (Streamable HTTP, Bearer gw_…)──► _BearerAuth
          AuditLog.record("tool.call.decided", tool, arguments, decision, reasons,   ← before the call
                          definition_sha256, definition_approved_by)
            not approved      → "tool.call.failed", error result "<tool> is waiting for review: …"
+           undeclared argument → "tool.call.failed", error result "<tool> does not declare the argument …"
            DENY              → error result "Denied by policy: <ids>"
            REQUIRE_APPROVAL  → the approval hold (12), then the definition, policy, key and client are checked again
            ALLOW             → HttpMcpUpstreams.call ─► upstream MCP server
@@ -95,6 +96,26 @@ The definition is fetched after the policy decision, and only the audit record c
 - **A server that changes what a tool does and keeps its definition.** The definition is only what the server says about itself. The policy, the approval hold and the server's own access rules have to deal with that.
 - **A change between the check and the call.** They are two requests, and MCP has no way to say "run this only if the definition is still X". The gap is short, but the server picks its moment. A server that wants to cheat doesn't need the gap, though: it can simply use the point above.
 - **A server that answers the gateway's check honestly and lies elsewhere**, for example in a tool's result.
+
+### Only declared arguments
+
+The policy judges the arguments whose names it knows. Most servers ignore an argument they don't know, and don't complain. So a caller could add `path: /sandbox/ok` to a tool that really uses `file_path`, and the policy judged the wrong one. Now a call is refused if it has a top-level argument that the approved definition doesn't declare.
+
+**The rule: only the names in the input schema's own `properties` are declared.** The schema is read as data and never run as a validator, because a pattern in it would be the server's code on our event loop.
+
+| The schema | What a call may have |
+|---|---|
+| Says nothing about extra arguments, as most do (JSON Schema then allows them) | The names in `properties` |
+| `additionalProperties` is true or a schema, or there are `patternProperties` | The names in `properties`. The free ones are refused. |
+| Names arguments only in `allOf`, `anyOf`, `oneOf` or behind a `$ref` | Not those names |
+| No `properties` | No arguments |
+| `"path": false` or `"path": {"not": {}}` | Not `path`: the tool says that it never takes it |
+
+Ordinary tools work as before, because the usual SDKs write every argument into `properties`. **What stops working:** a tool that takes names of the caller's choice, or that describes its arguments only through `$ref` or `allOf`. Such a tool has to list its arguments, or take the free ones inside one declared object. There is no setting to let them through: that would bring the decoy back for exactly those tools.
+
+**Which tools stay less protected:** those with a declared argument that the policy doesn't know by name, or with paths inside a nested value. The gateway checks names at the top level only and doesn't know what they mean. See the gaps in 07.
+
+A call that the policy denies is recorded as a denial, whatever its arguments. For the others, the chain has the decision and then `tool.call.failed` with the cause `undeclared argument "path"`. The client hears the same name. It is written as ASCII JSON and cut at 60 characters, because the caller chose it.
 
 ### On the audit chain
 

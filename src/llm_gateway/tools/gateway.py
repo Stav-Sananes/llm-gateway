@@ -1,7 +1,7 @@
 """The MCP aggregator's use case: every tool call is decided, audited, then forwarded.
 
     check name and size ─► decide (Cedar) ─► check the definition ─► audit "tool.call.decided"
-        ─► denied, or the tool's definition is not approved → refusal
+        ─► denied, or the tool's definition is not approved or lacks an argument → refusal
         ─► needs approval → held until a human decides ─► audit "tool.call.approval"
               ├► approved → check the definition, policy, key and client again → upstream
               │                                                       ─► audit the outcome

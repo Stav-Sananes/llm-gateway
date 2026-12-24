@@ -1,10 +1,13 @@
-"""Only a tool whose definition a person approved is listed or run (see pinning.py).
+"""Only a tool whose definition a person approved is listed or run (see pinning.py), and only
+with arguments which that definition declares. A server ignores the others, but the policy and
+the person who approves the call would believe them.
 
 A call is checked against what the server offers at that moment, not against an earlier
 listing: the server can change a tool in between. It can still change it after this check,
 and it can change what a tool does without touching the definition. Neither shows here.
 """
 
+import json
 import logging
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -29,12 +32,15 @@ from llm_gateway.tools.ports import UpstreamServers
 
 logger = logging.getLogger(__name__)
 
+_SHOWN_NAME_CHARS = 60  # an argument's name is client input of any length
+
 PINS_UNAVAILABLE = "The approved tool definitions can't be read right now."
 
 
 @dataclass(frozen=True)
 class Refusal:
-    """Why a call was not sent. Neither text quotes the server."""
+    """Why a call was not sent. Neither text quotes the server, and what they quote of the
+    client is short and escaped: the cause is logged too."""
 
     cause: str  # for the audit chain
     message: str  # for the client
@@ -70,7 +76,8 @@ class DefinitionCheck:
         return [spec for spec in specs if _approved(definitions.get(_key(spec)), pins)]
 
     async def check(self, tenant: Tenant, call: ToolCall, within_s: float) -> CheckedTool:
-        """Fetch the tool's definition from its server now, and compare it with the approved one."""
+        """Fetch the tool's definition from its server now, and compare it with the approved one.
+        Then compare the call's arguments with that definition."""
         try:
             offered = await self._upstreams.tools_of(tenant, call.server, within_s)
         except UnknownToolError as error:
@@ -89,10 +96,15 @@ class DefinitionCheck:
                 refusal=Refusal(f"approved definitions unavailable: {error}", message)
             )
         definition = definitions.get((call.server, call.tool))
-        fingerprint = definition.fingerprint if definition else None
-        if not _approved(definition, pins):
+        if definition is None or not _approved(definition, pins):
+            fingerprint = definition.fingerprint if definition else None
             return CheckedTool(fingerprint, refusal=_waiting_for_review(call))
-        return CheckedTool(fingerprint, pins[call.server, call.tool].approved_by)
+        # From here on `definition` is the approved one, to the letter.
+        return CheckedTool(
+            definition.fingerprint,
+            pins[definition.key].approved_by,
+            _undeclared_arguments(call, definition),
+        )
 
     async def check_again(
         self, tenant: Tenant, call: ToolCall, before: CheckedTool, within_s: float
@@ -138,6 +150,26 @@ def _waiting_for_review(call: ToolCall) -> Refusal:
         f"{call.qualified_name} is waiting for review: its definition is new or has changed. "
         "The call was not sent.",
     )
+
+
+def _undeclared_arguments(call: ToolCall, approved: ToolDefinition) -> Refusal | None:
+    declared = approved.argument_names
+    undeclared = [name for name in call.arguments if name not in declared]
+    if not undeclared:
+        return None
+    which = _quoted(undeclared[0])
+    if len(undeclared) > 1:
+        which += f" and {len(undeclared) - 1} more"
+    return Refusal(
+        f"undeclared argument {which}",
+        f"{call.qualified_name} does not declare the argument {which}. The call was not sent.",
+    )
+
+
+def _quoted(name: str) -> str:
+    """As ASCII JSON, so that it can't start a line or hide a part of one."""
+    shown = json.dumps(name[:_SHOWN_NAME_CHARS])
+    return shown if len(name) <= _SHOWN_NAME_CHARS else f"{shown} (cut, {len(name)} characters)"
 
 
 def _changed_meanwhile(call: ToolCall) -> Refusal:

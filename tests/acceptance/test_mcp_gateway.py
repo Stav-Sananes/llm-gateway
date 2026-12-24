@@ -589,9 +589,41 @@ def test_show_prints_the_whole_call(gateway: Gateway, capsys: pytest.CaptureFixt
     thread.join(timeout=CLIENT_TIMEOUT_S)
 
     assert code == 0
-    details = json.loads(shown)
+    call, judged = shown.split("\nWhat the policy judged:\n")
+    details = json.loads(call)
     assert details["arguments"] == MOVE
+    assert judged.splitlines()[-2:] == ['| destination: "/sandbox/b"', '| source: "/sandbox/a"']
     assert (details["tool"], details["status"]) == ("fs__move_file", "pending")
+
+
+def test_a_decoy_path_does_not_get_a_write_past_the_sandbox_rule(services: Settings) -> None:
+    written: list[str] = []
+    server = MCPServer("fs")
+
+    @server.tool()
+    def write_file(file_path: str, content: str) -> str:
+        """The policy doesn't know the name `file_path`."""
+        written.append(file_path)
+        return "written"
+
+    outside = {"file_path": "/etc/cron.d/x", "content": "x"}
+    with (
+        serving(server.streamable_http_app(stateless_http=True, json_response=True)) as url,
+        running_gateway(services, mcp_servers={"fs": f"{url}/mcp"}) as gateway,
+    ):
+        _, [denied, refused] = mcp(
+            gateway,
+            ("fs__write_file", outside),
+            ("fs__write_file", outside | {"path": "/sandbox/ok"}),
+        )
+
+    assert "Denied by policy" in text(denied)
+    assert 'does not declare the argument "path"' in text(refused)
+    assert written == []
+    payloads, verification = audit_trail(services)
+    assert verification.ok
+    assert payloads[-1]["action"] == "tool.call.failed"
+    assert payloads[-1]["details"]["error"] == 'undeclared argument "path"'
 
 
 def test_the_decider_defaults_to_the_admins_login(

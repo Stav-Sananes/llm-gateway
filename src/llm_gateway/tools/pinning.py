@@ -24,6 +24,9 @@ _MAX_DEFINITION_BYTES = 256 * 1024
 # Over all time: above what one listing can hold, so that tools can be renamed.
 MAX_PINS_PER_SERVER = 1000
 
+# Schemas that accept no value at all, as JSON Schema and zod write them.
+_NEVER: tuple[Any, ...] = (False, {"not": {}})
+
 type ToolKey = tuple[str, str]  # server, tool
 
 
@@ -46,6 +49,19 @@ class ToolDefinition:
     @property
     def fingerprint(self) -> str:
         return hashlib.sha256(self.canonical.encode()).hexdigest()
+
+    @property
+    def argument_names(self) -> frozenset[str]:
+        """The arguments a call may have: the names in the input schema's own `properties`.
+
+        The schema is only read, never run: a pattern in it is the server's code. Names given
+        in any other way (additionalProperties, patternProperties, allOf, $ref) don't count,
+        because the person who approved the definition did not see them listed as arguments.
+        """
+        properties = json.loads(self.canonical)["input_schema"].get("properties")
+        if not isinstance(properties, dict):
+            return frozenset()
+        return frozenset(name for name, schema in properties.items() if schema not in _NEVER)
 
 
 def definition_of(spec: ToolSpec) -> ToolDefinition:
