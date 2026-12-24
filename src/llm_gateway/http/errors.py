@@ -1,22 +1,108 @@
 """Maps domain errors and validation failures to OpenAI-style error responses."""
 
+import logging
+import math
+import random
+
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from llm_gateway.chat.ports import ProviderRejectedError, ProviderUnavailableError
-from llm_gateway.http.presenter import error_payload
+from llm_gateway.chat.ports import (
+    GatewayBusyError,
+    ProviderRejectedError,
+    ProviderUnavailableError,
+)
+from llm_gateway.http.admission import AtCapacityError, at_capacity_response
+from llm_gateway.http.presenter import UPSTREAM_UNAVAILABLE, error_payload
+from llm_gateway.limits.ports import (
+    BudgetExhaustedError,
+    BudgetUnavailableError,
+    RateLimitedError,
+)
+from llm_gateway.tenancy.auth import InvalidApiKeyError
+from llm_gateway.tenancy.ports import TenantStoreUnavailableError
+
+logger = logging.getLogger(__name__)
 
 
 def register_error_handlers(app: FastAPI) -> None:
+    app.add_exception_handler(InvalidApiKeyError, _invalid_api_key)
+    app.add_exception_handler(TenantStoreUnavailableError, _tenant_store_unavailable)
+    app.add_exception_handler(RateLimitedError, _rate_limited)
+    app.add_exception_handler(BudgetExhaustedError, _budget_exhausted)
+    app.add_exception_handler(BudgetUnavailableError, _budget_unavailable)
+    app.add_exception_handler(AtCapacityError, _at_capacity)
+    # More specific than ProviderUnavailableError, so it wins for a busy gateway.
+    app.add_exception_handler(GatewayBusyError, _at_capacity)
     app.add_exception_handler(ProviderUnavailableError, _provider_unavailable)
     app.add_exception_handler(ProviderRejectedError, _provider_rejected)
     app.add_exception_handler(RequestValidationError, _invalid_request)
 
 
-async def _provider_unavailable(_: Request, error: Exception) -> JSONResponse:
+async def _invalid_api_key(_: Request, error: Exception) -> JSONResponse:
+    # One message for every case: don't tell a caller which part of its key was wrong.
     return JSONResponse(
-        error_payload(str(error), "upstream_error"), status_code=status.HTTP_502_BAD_GATEWAY
+        error_payload("Invalid API key.", "invalid_request_error", "invalid_api_key"),
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+async def _tenant_store_unavailable(_: Request, error: Exception) -> JSONResponse:
+    # Only the cause's type: the message holds the SQL parameters, which include the key hash.
+    logger.error("tenant store unavailable (%s)", type(error.__cause__).__name__)
+    return JSONResponse(
+        error_payload("Authentication is temporarily unavailable.", "service_unavailable"),
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+    )
+
+
+async def _rate_limited(_: Request, error: Exception) -> JSONResponse:
+    if not isinstance(error, RateLimitedError):
+        raise error
+    return JSONResponse(
+        error_payload(
+            "Rate limit reached. Retry after the time in the Retry-After header.",
+            "requests",
+            "rate_limit_exceeded",
+        ),
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        headers={"Retry-After": str(math.ceil(error.retry_after_s))},
+    )
+
+
+async def _budget_exhausted(_: Request, error: Exception) -> JSONResponse:
+    return JSONResponse(
+        error_payload(
+            "Token budget for this period is used up.", "insufficient_quota", "insufficient_quota"
+        ),
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+    )
+
+
+async def _budget_unavailable(_: Request, error: Exception) -> JSONResponse:
+    # Fail closed: without the budget store, spend can't be capped.
+    logger.error("token budget unavailable (%s)", type(error.__cause__).__name__)
+    return JSONResponse(
+        error_payload("Usage limits are temporarily unavailable.", "service_unavailable"),
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+    )
+
+
+async def _at_capacity(_: Request, error: Exception) -> JSONResponse:
+    if isinstance(error, AtCapacityError):
+        return at_capacity_response(error.retry_after_s)
+    # Every provider's connections are in use: jittered too, so the clients turned away
+    # together don't come back together.
+    return at_capacity_response(random.randint(1, 3))  # noqa: S311 - not a secret
+
+
+async def _provider_unavailable(_: Request, error: Exception) -> JSONResponse:
+    logger.error("no provider could serve the request: %s", error)
+    return JSONResponse(
+        error_payload(UPSTREAM_UNAVAILABLE, "upstream_error"),
+        status_code=status.HTTP_502_BAD_GATEWAY,
     )
 
 

@@ -7,13 +7,13 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 import uvicorn
-from fastapi import FastAPI
+from starlette.types import ASGIApp
 
 STARTUP_TIMEOUT_S = 5.0
 
 
 @contextmanager
-def serving(app: FastAPI) -> Iterator[str]:
+def serving(app: ASGIApp) -> Iterator[str]:
     """Serve `app` on an ephemeral localhost port; yield its base URL."""
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
@@ -28,6 +28,18 @@ def serving(app: FastAPI) -> Iterator[str]:
         server.should_exit = True
         thread.join(timeout=STARTUP_TIMEOUT_S)
         sock.close()
+
+
+@contextmanager
+def silent_local_url() -> Iterator[str]:
+    """A URL that accepts TCP connections and never answers: a hung server.
+
+    The kernel completes the handshake from the listen backlog, so nothing needs to accept().
+    """
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        yield f"http://127.0.0.1:{sock.getsockname()[1]}"
 
 
 def unused_local_url() -> str:

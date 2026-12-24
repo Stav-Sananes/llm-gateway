@@ -17,6 +17,7 @@ class ChatRequest:
     messages: Sequence[Message]
     max_tokens: int | None = None
     temperature: float | None = None
+    has_tools: bool = False  # the client offered tools: its answer may be a tool call
 
 
 @dataclass(frozen=True)
@@ -30,10 +31,19 @@ class Usage:
 
 
 @dataclass(frozen=True)
+class Origin:
+    """Which provider and model produced the chunks from here on."""
+
+    provider: str
+    model: str
+
+
+@dataclass(frozen=True)
 class CompletionChunk:
     content: str = ""
     finish_reason: str | None = None
     usage: Usage | None = None
+    origin: Origin | None = None  # set by the router on the first chunk a provider serves
 
 
 @dataclass(frozen=True)

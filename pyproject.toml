@@ -7,19 +7,30 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "alembic>=1.20.1",
+    "anthropic>=2.4.0",
+    "asyncpg>=0.32.0",
+    "cedarpy>=4.12.2",
     "fastapi>=0.162.0",
     "httpx>=0.28.1",
+    "httpx2>=2.16.0",
+    "mcp>=2.3.0",
     "opentelemetry-api>=1.45.1",
     "opentelemetry-exporter-otlp-proto-http>=1.45.1",
     "opentelemetry-instrumentation-fastapi>=0.66b1",
     "opentelemetry-instrumentation-httpx>=0.66b1",
     "opentelemetry-sdk>=1.45.1",
+    "prometheus-client>=0.26.0",
     "pydantic-settings>=2.16.1",
+    "qdrant-client>=1.20.0",
+    "redis>=8.1.0",
+    "sqlalchemy[asyncio]>=2.1.6",
+    "sqlglot>=30.29.0",
     "uvicorn[standard]>=0.54.0",
 ]
 
 [project.scripts]
-llm-gateway = "llm_gateway.main:run"
+llm-gateway = "llm_gateway.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.11.7,<0.12.0"]
@@ -29,7 +40,11 @@ build-backend = "uv_build"
 dev = [
     "mypy>=2.4.0",
     "pytest>=9.1.1",
+    "pytest-timeout>=2.4.0",
+    "pyyaml>=6.0.3",
     "ruff>=0.17.3",
+    "testcontainers[postgres,qdrant,redis]>=4.15.0",
+    "types-pyyaml>=6.0.12.20260906",
 ]
 
 [tool.ruff]
@@ -41,14 +56,18 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "ASYNC", "RUF", "N", "S"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101"]
+# An operator's script that runs fixed docker commands.
+"chaos/**" = ["S603", "S607"]
 
 [tool.mypy]
 strict = true
 python_version = "3.12"
 mypy_path = ["src", "."]
-packages = ["llm_gateway", "harness", "tests"]
+packages = ["llm_gateway", "harness", "tests", "chaos"]
 explicit_package_bases = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+# A broken deadline must fail a test, not hang the run.
+timeout = 120
