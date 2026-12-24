@@ -1,5 +1,6 @@
 import json
 import math
+import threading
 from collections.abc import Mapping, Sequence
 from typing import Any
 from uuid import UUID
@@ -12,6 +13,7 @@ from llm_gateway.approvals.hold import ApprovalHold, HoldSettings
 from llm_gateway.audit.log import AuditLog
 from llm_gateway.audit.ports import AuditUnavailableError
 from llm_gateway.audit.redaction import REDACTED
+from llm_gateway.limits.turns import TenantTurns
 from llm_gateway.policy.model import Decision, PolicyDecision, ToolCall
 from llm_gateway.tenancy.keys import issue_key
 from llm_gateway.tenancy.model import Tenant
@@ -19,6 +21,7 @@ from llm_gateway.tools.definition_check import DefinitionCheck
 from llm_gateway.tools.gateway import (
     APPROVALS_UNAVAILABLE,
     AUDIT_UNAVAILABLE,
+    POLICY_BUSY,
     ToolGateway,
     result_fingerprint,
 )
@@ -514,3 +517,55 @@ async def test_an_approved_call_does_not_run_when_its_approval_cant_be_audited()
     assert result.content[0]["text"] == AUDIT_UNAVAILABLE
     assert upstreams.calls == []
     assert [a["action"] for a in audited] == ["tool.call.decided"]
+
+
+class SlowPolicy(FixedPolicy):
+    """Decides when the test says so. Records whose call it judged, in order."""
+
+    def __init__(self) -> None:
+        super().__init__(Decision.ALLOW)
+        self.may_decide = threading.Semaphore(0)
+
+    def decide(self, call: ToolCall) -> PolicyDecision:
+        super().decide(call)
+        assert self.may_decide.acquire(timeout=5)
+        return self._decision
+
+
+async def test_a_quiet_tenants_call_is_judged_before_the_noisy_ones_queue() -> None:
+    policy = SlowPolicy()
+    gateway, _, _ = a_gateway(policy)
+    globex = Tenant(UUID(int=2), "globex")
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tasks:
+            for tenant in (ACME, ACME, ACME, ACME, globex):
+                tasks.start_soon(gateway.call, tenant, "sql__query", {"sql": "SELECT 1"})
+                await anyio.sleep(0.01)
+            policy.may_decide.release(5)
+
+    judged = [call.tenant_name for call in policy.calls]
+    assert judged == ["acme", "globex", "acme", "acme", "acme"]
+
+
+async def test_a_call_that_can_not_be_judged_soon_is_refused_and_never_runs() -> None:
+    policy, upstreams, store = SlowPolicy(), FakeUpstreams(), InMemoryAuditStore()
+    turns = TenantTurns(at_once=1, max_waiting=0)
+    gateway = ToolGateway(
+        upstreams, trusting(upstreams), policy, AuditLog(store), policy_turns=turns
+    )
+    results: list[ToolResult] = []
+
+    async def call() -> None:
+        results.append(await gateway.call(ACME, "sql__query", {"sql": "SELECT 1"}))
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(call)
+            await anyio.sleep(0.01)
+            await call()
+            assert [r.content[0]["text"] for r in results] == [POLICY_BUSY]
+            assert (upstreams.calls, await actions(store)) == ([], [])
+            policy.may_decide.release()
+
+    assert results[1] == OK

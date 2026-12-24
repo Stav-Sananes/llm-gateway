@@ -3,6 +3,7 @@
 import json
 from collections.abc import Awaitable, Callable
 from typing import Any
+from uuid import UUID
 
 import anyio
 import pytest
@@ -10,6 +11,7 @@ import pytest
 from llm_gateway.approvals.desk import ApprovalDesk
 from llm_gateway.approvals.hold import ApprovalHold, HoldSettings
 from llm_gateway.audit.log import AuditLog
+from llm_gateway.limits.turns import TenantTurns
 from llm_gateway.policy.model import Decision, PolicyDecision, ToolCall
 from llm_gateway.tools.gateway import ToolGateway
 from llm_gateway.tools.held_check import NO_KEY, Caller
@@ -34,7 +36,7 @@ class ChangingPolicy:
 class HeldCall:
     """One call that `dana` approves, after `meanwhile` has happened."""
 
-    def __init__(self, limits: ToolLimits | None = None) -> None:
+    def __init__(self, limits: ToolLimits | None = None, turns: TenantTurns | None = None) -> None:
         self.caller = FakeCaller()
         self.policy_now = ChangingPolicy()
         self.upstreams = FakeUpstreams()
@@ -48,6 +50,7 @@ class HeldCall:
             limits or ToolLimits(),
             hold=ApprovalHold(self._approvals, HoldSettings(timeout_s=1, poll_s=0.001)),
             policy_now=self.policy_now,
+            policy_turns=turns,
         )
 
     async def approved_after(
@@ -105,6 +108,26 @@ async def test_a_call_is_not_sent_when_its_key_cannot_be_checked() -> None:
 
     assert told == "The API key can't be checked right now. The call was not sent."
     assert cause == "the API key could not be checked: tenant store unavailable"
+
+
+async def test_the_policy_check_after_the_approval_takes_a_turn_like_the_first_one() -> None:
+    turns = TenantTurns(at_once=1, max_waiting=0)
+    held = HeldCall(turns=turns)
+
+    async def another_tenants_decision() -> None:
+        async with turns.turn(UUID(int=2)):
+            await anyio.sleep_forever()
+
+    async with anyio.create_task_group() as others:
+
+        def meanwhile() -> None:
+            others.start_soon(another_tenants_decision)
+
+        told, cause = await held.refusal(meanwhile)
+        others.cancel_scope.cancel()
+
+    assert told == "Policy checks are busy. The call was not sent."
+    assert cause.startswith("no policy check after the approval")
 
 
 async def test_a_held_call_without_a_key_to_check_is_not_sent() -> None:

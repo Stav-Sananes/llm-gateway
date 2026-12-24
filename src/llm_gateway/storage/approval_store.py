@@ -18,14 +18,17 @@ from llm_gateway.approvals.ports import (
     ApprovalUnavailableError,
     TooManyPendingError,
 )
+from llm_gateway.limits.turns import NoTurnError, TenantTurns
 from llm_gateway.storage.tables import approvals, cancelled_calls
 
-_UNAVAILABLE = (SQLAlchemyError, OSError, TimeoutError)
+_UNAVAILABLE = (NoTurnError, SQLAlchemyError, OSError, TimeoutError)
 
 
 class PostgresApprovalStore:
     def __init__(self, engine: AsyncEngine) -> None:
         self._engine = engine
+        # _one_at_a_time makes a tenant's writes wait for each other: here, without a connection.
+        self._turns = TenantTurns()
 
     async def hold(self, approval: Approval, max_pending: int, now: datetime) -> None:
         waiting = (
@@ -38,7 +41,7 @@ class PostgresApprovalStore:
             )
         )
         try:
-            async with self._engine.begin() as connection:
+            async with self._turns.turn(approval.tenant_id), self._engine.begin() as connection:
                 # One tenant's holds are counted and added one at a time, so concurrent
                 # calls can't all slip under the limit together.
                 await _one_at_a_time(connection, approval.tenant_id)
@@ -71,7 +74,7 @@ class PostgresApprovalStore:
             .on_conflict_do_nothing()
         )
         try:
-            async with self._engine.begin() as connection:
+            async with self._turns.turn(tenant_id), self._engine.begin() as connection:
                 # The same lock as hold: the call is either parked already, and abandoned
                 # here, or parked after this commits, and then finds the cancel.
                 await _one_at_a_time(connection, tenant_id)

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from llm_gateway.limits.turns import NoTurnError, TenantTurns
 from llm_gateway.policy.model import ToolCall
 from llm_gateway.tenancy.model import Tenant
 from llm_gateway.tools.model import ToolSpec, UnknownToolError, UpstreamUnavailableError
@@ -67,12 +68,15 @@ class DefinitionCheck:
         self._upstreams = upstreams
         self._pins = pins
         self._first_sight = first_sight
+        # A new definition waits for a lock on its server, with a database connection in hand.
+        # So one tenant only gets this many connections here.
+        self._turns = TenantTurns(per_tenant=2)
 
     async def approved_tools(self, tenant: Tenant) -> Sequence[ToolSpec]:
         """Raises PinsUnavailableError: an empty list would say that there are no tools."""
         specs = await self._upstreams.list_tools(tenant)
         definitions = _definitions(specs)
-        pins = await self._observe(definitions)
+        pins = await self._observe(tenant, definitions)
         return [spec for spec in specs if _approved(definitions.get(_key(spec)), pins)]
 
     async def check(self, tenant: Tenant, call: ToolCall, within_s: float) -> CheckedTool:
@@ -89,7 +93,7 @@ class DefinitionCheck:
             return CheckedTool(refusal=unavailable(call, f"{call.server} offers no such tool"))
         definitions = _definitions(specs)
         try:
-            pins = await self._observe(definitions)
+            pins = await self._observe(tenant, definitions)
         except PinsUnavailableError as error:
             message = f"{PINS_UNAVAILABLE} The call was not sent."
             return CheckedTool(
@@ -127,10 +131,14 @@ class DefinitionCheck:
         return CheckedTool(pin.approved.fingerprint, pin.approved_by)
 
     async def _observe(
-        self, definitions: Mapping[ToolKey, ToolDefinition]
+        self, tenant: Tenant, definitions: Mapping[ToolKey, ToolDefinition]
     ) -> Mapping[ToolKey, ToolPin]:
         now = datetime.now(UTC)
-        pins = await self._pins.observe(list(definitions.values()), self._first_sight, now)
+        try:
+            async with self._turns.turn(tenant.id):
+                pins = await self._pins.observe(list(definitions.values()), self._first_sight, now)
+        except NoTurnError as error:
+            raise PinsUnavailableError(str(error)) from error
         for (server, tool), pin in pins.items():
             if pin.pending_seen_at == now:  # once per change, not once per request
                 logger.warning(

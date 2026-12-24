@@ -24,6 +24,7 @@ from mcp.shared.exceptions import MCPError
 from pydantic import SecretStr
 from sqlalchemy import select
 from starlette.applications import Starlette
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from harness.fake_mcp import (
     Flood,
@@ -650,19 +651,73 @@ def test_the_per_tenant_limit_comes_from_settings(services: Settings) -> None:
     assert gateway.fs.calls == []
 
 
-def test_tool_calls_have_their_own_cap(
+ORDERS = ("sql__query", {"sql": "SELECT * FROM analytics.orders"})
+
+
+def test_a_call_waiting_for_approval_takes_no_place_from_ordinary_calls(
     services: Settings, capsys: pytest.CaptureFixture[str]
 ) -> None:
     with running_gateway(services, max_concurrent_tool_calls=1) as gateway:
-        thread, _ = held_call(gateway)  # waits for approval: holds the only place
+        thread, _ = held_call(gateway)
         approval_id = waiting_approval(capsys)
-        _, [busy] = mcp(gateway, ("sql__query", {"sql": "SELECT * FROM analytics.orders"}))
+        _, [meanwhile] = mcp(gateway, ORDERS)
         approvals(capsys, "reject", approval_id, "--by", "dana", "--yes")
         thread.join(timeout=CLIENT_TIMEOUT_S)
-        _, [after] = mcp(gateway, ("sql__query", {"sql": "SELECT * FROM analytics.orders"}))
 
-    assert busy.is_error and "at capacity" in text(busy)
-    assert not after.is_error
+    assert not meanwhile.is_error
+
+
+def stopped_until(finish: threading.Event, entered: threading.Event, app: ASGIApp) -> ASGIApp:
+    """`app`, which answers nothing before `finish`."""
+
+    async def waiting_app(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            entered.set()
+            await asyncio.to_thread(finish.wait, CLIENT_TIMEOUT_S)
+        await app(scope, receive, send)
+
+    return waiting_app
+
+
+def test_a_tenant_at_its_share_of_running_calls_leaves_places_for_another(
+    services: Settings,
+) -> None:
+    def call(url: str, key: str, tool: str, arguments: dict[str, Any]) -> str:
+        request = {
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments},
+        }  # fmt: skip
+        headers = MCP_HEADERS | {"Authorization": f"Bearer {key}"}
+        answer = httpx.post(url, json=request, headers=headers, timeout=CLIENT_TIMEOUT_S)
+        return str(answer.json()["result"]["content"][0]["text"])
+
+    write = ("fs__write_file", {"path": "/sandbox/a", "content": "hi"})
+    entered, finish = threading.Event(), threading.Event()
+    slow_sql = stopped_until(finish, entered, create_fake_sql_server(McpCallLog()))
+    with (
+        serving(slow_sql) as sql_url,
+        serving(create_fake_fs_server(McpCallLog())) as fs_url,
+        ThreadPoolExecutor(max_workers=1) as background,
+        running_gateway(
+            services,
+            max_concurrent_tool_calls=2,
+            mcp_servers={"sql": f"{sql_url}/mcp", "fs": f"{fs_url}/mcp"},
+        ) as gateway,
+    ):
+        try:
+            running = background.submit(call, gateway.url, gateway.api_key, *ORDERS)
+            assert entered.wait(CLIENT_TIMEOUT_S)
+            over_its_share = call(gateway.url, gateway.api_key, *write)
+            other_tenant = call(gateway.url, new_api_key(services, "globex"), *write)
+        finally:
+            finish.set()
+        finished = running.result()
+        metrics = httpx.get(gateway.url.replace("/mcp", "/metrics")).text
+
+    assert "Too many of this tenant's calls are running" in over_its_share
+    assert other_tenant.startswith("wrote")
+    assert "total" in finished
+    assert 'gateway_requests_shed_total{kind="tenant_share"} 1.0' in metrics
 
 
 def test_a_rate_limited_call_reaches_neither_the_upstream_nor_the_audit_chain(

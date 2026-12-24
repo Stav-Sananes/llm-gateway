@@ -160,3 +160,18 @@ def test_arguments_that_give_no_facts_are_named() -> None:
     }
 
     assert unjudged_arguments(arguments) == ["files", "source", "query", "file_path"]
+
+
+def test_sql_that_takes_too_many_steps_to_parse_is_unparsed() -> None:
+    # Each nested ARRAY doubles the parser's work: 40 of them would take it centuries.
+    facts = sql_facts("SELECT " + "ARRAY[" * 40 + "1" + "]" * 40)
+
+    assert facts["parsed"] is False
+
+
+def test_the_longest_ordinary_query_is_still_parsed() -> None:
+    columns = ",".join(["a::int"] * 9_300)  # 64 KiB: the most a call may carry
+
+    facts = sql_facts(f"SELECT {columns} FROM public.t")  # noqa: S608 - never run
+
+    assert facts["only_select"] is True

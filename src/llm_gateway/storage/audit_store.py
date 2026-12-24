@@ -10,17 +10,22 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from llm_gateway.audit.chain import EMPTY_CHAIN, AuditEvent, AuditRecord, ChainHead, next_record
 from llm_gateway.audit.ports import AuditUnavailableError
+from llm_gateway.limits.turns import NoTurnError, TenantTurns
 from llm_gateway.storage.tables import audit_events, audit_heads
 
 
 class PostgresAuditStore:
     def __init__(self, engine: AsyncEngine, batch_size: int = 1000) -> None:
         self._engine = engine
+        # One tenant's appends wait for each other anyway, on its head row. They wait here
+        # instead, without a connection. Three, so that the next is ready when the row is free:
+        # with two, a tenant wrote a third less on a slow database.
+        self._turns = TenantTurns(per_tenant=3)
         self._batch_size = batch_size  # verify reads the chain in pages, never all at once
 
     async def append(self, event: AuditEvent) -> AuditRecord:
         try:
-            async with self._engine.begin() as connection:
+            async with self._turns.turn(event.tenant_id), self._engine.begin() as connection:
                 head = await _locked_head(connection, event.tenant_id)
                 record = next_record(head, event)
                 await connection.execute(
@@ -37,7 +42,7 @@ class PostgresAuditStore:
                     .where(audit_heads.c.tenant_id == event.tenant_id)
                     .values(seq=record.seq, hash=record.hash)
                 )
-        except (SQLAlchemyError, OSError, TimeoutError) as error:
+        except (NoTurnError, SQLAlchemyError, OSError, TimeoutError) as error:
             raise AuditUnavailableError(type(error).__name__) from error
         return record
 

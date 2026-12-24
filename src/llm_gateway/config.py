@@ -47,7 +47,8 @@ class Settings(BaseSettings):
     # places until its calls time out, and the rest still reach the fallback.
     upstream_max_connections: int = Field(default=512, gt=0)
     # Admission (see http/admission.py): new requests get a 503 while the event loop runs
-    # later than this, or past these many in flight (chat and tool calls apart). Each
+    # later than this, or past these many in flight (chat and tool calls apart). One tenant gets
+    # at most half of the tool-call places, less when others are busy (http/tenant_shares.py). Each
     # provider also takes at most upstream_max_connections calls at once.
     max_loop_lag_s: float = Field(default=0.05, gt=0)
     max_concurrent_chats: int = Field(default=1024, gt=0)

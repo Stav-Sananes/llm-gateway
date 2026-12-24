@@ -18,6 +18,7 @@ import logging
 import math
 import uuid
 from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
@@ -44,15 +45,24 @@ class Waiter(Protocol):
 
     def has_left(self) -> bool: ...
 
+    def parked(self) -> AbstractContextManager[None]:
+        """Entered for as long as the call waits for a human. Raises TooManyPendingError."""
+        ...
 
-class _StaysWaiting:
-    cancel_ref = None
+
+class PatientWaiter:
+    """Never leaves, never cancels, and may always wait. Other waiters override what differs."""
+
+    cancel_ref: str | None = None
 
     def has_left(self) -> bool:
         return False
 
+    def parked(self) -> AbstractContextManager[None]:
+        return nullcontext()
 
-STAYS_WAITING = _StaysWaiting()
+
+STAYS_WAITING = PatientWaiter()
 
 
 @dataclass(frozen=True)

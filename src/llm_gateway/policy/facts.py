@@ -22,8 +22,9 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-import sqlglot
 from sqlglot import exp
+from sqlglot.dialects.postgres import Postgres
+from sqlglot.parsers.postgres import PostgresParser
 
 # Argument names that carry a filesystem path, and those that carry SQL.
 PATH_ARGUMENTS = frozenset(
@@ -47,6 +48,30 @@ _WRITES = (
 
 class UnsafeArgumentError(ValueError):
     """An argument the gateway can't judge safely; the call is denied without asking Cedar."""
+
+
+# Reading one token is one step. Ordinary SQL takes one or two steps a token, so 64 KiB of it
+# stays under 80,000, but the parser reads nested ARRAY[…] again at every level: 20 of them, in
+# 130 characters, took 12 seconds, and each one more doubles that. This many take about half a
+# second.
+_MAX_PARSE_STEPS = 200_000
+
+
+class _ParseTooLongError(Exception):
+    """The SQL is built to keep the parser busy."""
+
+
+class _BoundedParser(PostgresParser):
+    """Gives up after _MAX_PARSE_STEPS. A thread can't be stopped from outside, so the parser has
+    to stop itself. Steps and not seconds: the same SQL gets the same decision on a busy machine."""
+
+    _steps = 0
+
+    def _advance(self, times: int = 1) -> None:
+        self._steps += 1
+        if self._steps > _MAX_PARSE_STEPS:
+            raise _ParseTooLongError
+        super()._advance(times)
 
 
 def derive_facts(arguments: Mapping[str, Any]) -> dict[str, Any]:
@@ -75,7 +100,9 @@ def normalized_path(path: str) -> str:
 
 def sql_facts(sql: str) -> dict[str, Any]:
     try:
-        statements = [s for s in sqlglot.parse(sql, read="postgres") if s is not None]
+        dialect = Postgres()
+        parsed = _BoundedParser(dialect=dialect).parse(dialect.tokenize(sql), sql)
+        statements = [s for s in parsed if s is not None]
     except Exception:
         return _UNPARSED
     tables = sorted({_table_name(t) for s in statements for t in _real_tables(s)})

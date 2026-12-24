@@ -34,6 +34,7 @@ from llm_gateway.approvals.ports import ApprovalUnavailableError, TooManyPending
 from llm_gateway.audit.chain import UnauditableEventError
 from llm_gateway.audit.log import AuditLog
 from llm_gateway.audit.ports import AuditUnavailableError
+from llm_gateway.limits.turns import NoTurnError, TenantTurns
 from llm_gateway.policy.model import Decision, ToolCall
 from llm_gateway.policy.ports import PolicyEngine
 from llm_gateway.tenancy.model import Tenant
@@ -61,6 +62,7 @@ logger = logging.getLogger(__name__)
 
 AUDIT_UNAVAILABLE = "The audit log is unavailable, so the call was not made."
 APPROVALS_UNAVAILABLE = "Approvals are unavailable, so the call was not made."
+POLICY_BUSY = "Policy checks are busy, so the call was not made. Retry in a few seconds."
 _AUDIT_FAILURES = (AuditUnavailableError, UnauditableEventError)
 DEFAULT_LIMITS = ToolLimits()
 _AUDITED_NAME_CHARS = 200  # a rejected name is client input of any length
@@ -76,6 +78,7 @@ class ToolGateway:
         limits: ToolLimits = DEFAULT_LIMITS,
         hold: ApprovalHold | None = None,  # None: calls needing approval are refused
         policy_now: PolicyEngine | None = None,  # judges approved calls again; None: `policy`
+        policy_turns: TenantTurns | None = None,
     ) -> None:
         self._upstreams = upstreams
         self._definitions = definitions
@@ -84,6 +87,9 @@ class ToolGateway:
         self._audit = audit
         self._limits = limits
         self._hold = hold
+        # One decision at a time. Parsing SQL holds the GIL, so a second thread decides nothing
+        # sooner and only slows the event loop: see docs/design/13.
+        self._policy_turns = policy_turns or TenantTurns(at_once=1)
 
     async def list_tools(self, tenant: Tenant) -> Sequence[ToolSpec]:
         """Raises PinsUnavailableError."""
@@ -116,7 +122,11 @@ class ToolGateway:
             )
             return ToolResult.error(str(error))
         # Off the event loop: deriving facts parses SQL, which takes a while on big inputs.
-        decision = await anyio.to_thread.run_sync(self._policy.decide, call)
+        try:
+            async with self._policy_turns.turn(tenant.id):
+                decision = await anyio.to_thread.run_sync(self._policy.decide, call)
+        except NoTurnError:  # not audited, like any refusal of a call that was never judged
+            return ToolResult.error(POLICY_BUSY)
         # After the policy: only the audit record comes between this check and the call.
         checked = (
             await self._definitions.on_file(call)
@@ -156,11 +166,10 @@ class ToolGateway:
         try:
             # Whatever came before the hold (a slow check) comes off the wait, not off the call.
             within_s = _left(deadline) - self._limits.held_call_s
-            approval = await self._hold.wait(call, reasons, client, within_s)
+            with client.parked():
+                approval = await self._hold.wait(call, reasons, client, within_s)
         except TooManyPendingError:
-            return ToolResult.error(
-                "Too many of this tenant's calls are already waiting for approval."
-            )
+            return ToolResult.error("Too many calls are already waiting for approval.")
         except ApprovalUnavailableError as error:
             logger.error("tool call %s not made, approvals failed: %s", call.qualified_name, error)
             return ToolResult.error(APPROVALS_UNAVAILABLE)
@@ -183,7 +192,7 @@ class ToolGateway:
             if now.refusal is not None:
                 return await self._not_sent(tenant, call, now.refusal, now.evidence)
             refusal = await refusal_after_approval(
-                self._policy_now, call, reasons, client, _left(deadline)
+                self._policy_now, self._policy_turns, call, reasons, client, _left(deadline)
             )
             if refusal is not None:
                 return await self._not_sent(tenant, call, refusal)

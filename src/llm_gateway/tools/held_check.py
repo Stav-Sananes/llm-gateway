@@ -11,7 +11,8 @@ from typing import Protocol
 
 import anyio
 
-from llm_gateway.approvals.hold import Waiter
+from llm_gateway.approvals.hold import PatientWaiter, Waiter
+from llm_gateway.limits.turns import NoTurnError, TenantTurns
 from llm_gateway.policy.model import Decision, ToolCall
 from llm_gateway.policy.ports import PolicyEngine
 from llm_gateway.tenancy.ports import TenantStoreUnavailableError
@@ -26,12 +27,7 @@ class Caller(Waiter, Protocol):
         ...
 
 
-class _NoKey:
-    cancel_ref = None
-
-    def has_left(self) -> bool:
-        return False
-
+class _NoKey(PatientWaiter):
     async def key_still_valid(self) -> bool:
         return False
 
@@ -41,6 +37,7 @@ NO_KEY = _NoKey()  # nothing to check later, so a call that is held never runs
 
 async def refusal_after_approval(
     policy: PolicyEngine,
+    turns: TenantTurns,  # the same as for the first decision: both parse SQL
     call: ToolCall,
     approved_for: Sequence[str],
     caller: Caller,
@@ -50,7 +47,7 @@ async def refusal_after_approval(
     reasons that the person saw."""
     try:
         with anyio.fail_after(within_s):
-            refusal = await _policy_refusal(policy, call, approved_for)
+            refusal = await _policy_refusal(policy, turns, call, approved_for)
             if refusal is None and not await caller.key_still_valid():
                 refusal = _refusal(
                     "the API key is no longer valid",
@@ -72,10 +69,15 @@ async def refusal_after_approval(
 
 
 async def _policy_refusal(
-    policy: PolicyEngine, call: ToolCall, approved_for: Sequence[str]
+    policy: PolicyEngine, turns: TenantTurns, call: ToolCall, approved_for: Sequence[str]
 ) -> Refusal | None:
-    # In a thread, like the first decision. Abandoned when the time is up: it changes nothing.
-    now = await anyio.to_thread.run_sync(policy.decide, call, abandon_on_cancel=True)
+    try:
+        async with turns.turn(call.tenant_id):
+            # In a thread, like the first decision. Abandoned when the time is up: it changes
+            # nothing.
+            now = await anyio.to_thread.run_sync(policy.decide, call, abandon_on_cancel=True)
+    except NoTurnError as error:
+        return _refusal(f"no policy check after the approval: {error}", "Policy checks are busy.")
     if now.decision is Decision.DENY:
         reasons = ", ".join(now.reasons)
         return _refusal(

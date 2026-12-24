@@ -3,6 +3,7 @@
 import logging
 import signal
 import socket
+import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 
@@ -31,9 +32,11 @@ from llm_gateway.http.admission import Admission, AdmissionLimits, LoopLag
 from llm_gateway.http.app import create_app
 from llm_gateway.http.mcp_cancel import CancelNotices
 from llm_gateway.http.mcp_endpoint import build_mcp_app, build_mcp_server
+from llm_gateway.http.tenant_shares import TenantShares
 from llm_gateway.limits.policies import FailOpenRateLimiter, UnlimitedBudget
 from llm_gateway.limits.ports import RateLimiter, TokenBudget
 from llm_gateway.limits.token_bucket import InMemoryRateLimiter
+from llm_gateway.limits.turns import TenantTurns
 from llm_gateway.metrics import (
     CacheMetrics,
     CircuitStates,
@@ -277,9 +280,14 @@ def build_app(settings: Settings) -> FastAPI:
     chat_admission = Admission(lag, limits, metrics.requests_shed.labels("chat").inc)
     tool_admission = Admission(
         lag,
-        AdmissionLimits(settings.max_concurrent_tool_calls, settings.max_loop_lag_s),
+        AdmissionLimits(max_loop_lag_s=settings.max_loop_lag_s),
         metrics.requests_shed.labels("tool_call").inc,
     )
+
+    def shed(kind: str) -> None:
+        metrics.requests_shed.labels(kind).inc()
+
+    tool_shares = TenantShares(tool_admission, settings.max_concurrent_tool_calls, shed)
 
     # Loaded now, so a broken policy file stops the gateway from starting.
     policy = CedarPolicyEngine(load_policies(settings.policy_file))
@@ -312,9 +320,10 @@ def build_app(settings: Settings) -> FastAPI:
         ),
         hold=hold,
         policy_now=CedarPolicyFile(settings.policy_file),
+        policy_turns=TenantTurns(at_once=1, on_refused=lambda: shed("policy")),
     )
     mcp_limiter = build_mcp_rate_limiter(settings, redis)
-    mcp_server = build_mcp_server(tools, mcp_limiter, tool_admission)
+    mcp_server = build_mcp_server(tools, mcp_limiter, tool_shares)
     mcp_app, mcp_sessions = build_mcp_app(
         mcp_server, authenticator, CancelNotices(hold, mcp_limiter)
     )
@@ -362,7 +371,14 @@ def build_app(settings: Settings) -> FastAPI:
     return app
 
 
+# How long the event loop waits for the GIL while the policy worker parses SQL. Python's 5 ms is
+# paid again at every step of every request: with 0.5 ms, a step took 4 ms and not 38, and the
+# parser was as fast. See docs/design/13.
+_THREAD_SWITCH_S = 0.0005
+
+
 def run(settings: Settings) -> None:
+    sys.setswitchinterval(_THREAD_SWITCH_S)
     uvicorn.run(
         build_app(settings),
         host=settings.host,

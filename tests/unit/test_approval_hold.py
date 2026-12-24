@@ -7,7 +7,7 @@ import anyio
 import pytest
 
 from llm_gateway.approvals.desk import ApprovalDesk, ApprovalNotPendingError
-from llm_gateway.approvals.hold import ApprovalHold, HoldSettings
+from llm_gateway.approvals.hold import ApprovalHold, HoldSettings, PatientWaiter
 from llm_gateway.approvals.model import GATEWAY, Approval, ApprovalStatus
 from llm_gateway.approvals.ports import ApprovalUnavailableError, TooManyPendingError
 from llm_gateway.policy.model import ToolCall
@@ -151,10 +151,8 @@ async def test_a_store_down_for_the_whole_hold_is_unavailable_never_approved() -
         await hold.wait(MOVE, REASONS)
 
 
-class LeftAfter:
+class LeftAfter(PatientWaiter):
     """A client that hangs up after `polls` polls."""
-
-    cancel_ref = None
 
     def __init__(self, polls: int) -> None:
         self._polls = polls
@@ -174,13 +172,10 @@ async def test_a_client_that_hangs_up_abandons_its_hold() -> None:
     assert world.store.approvals[approval.id].status is ApprovalStatus.ABANDONED
 
 
-class CancelsWith:
+class CancelsWith(PatientWaiter):
     """A client that stays connected, and may cancel its call."""
 
     cancel_ref = "call-7"
-
-    def has_left(self) -> bool:
-        return False
 
 
 async def test_a_cancelled_call_stops_waiting_and_the_approver_is_told_why() -> None:

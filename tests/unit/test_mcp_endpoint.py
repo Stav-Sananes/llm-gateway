@@ -5,12 +5,14 @@ from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
+import anyio
 import httpx
 import pytest
 
 from llm_gateway.audit.log import AuditLog
-from llm_gateway.http.admission import Admission, AdmissionLimits, LoopLag
+from llm_gateway.http.admission import Admission, LoopLag
 from llm_gateway.http.mcp_endpoint import build_mcp_app, build_mcp_server
+from llm_gateway.http.tenant_shares import TenantShares
 from llm_gateway.limits.token_bucket import InMemoryRateLimiter
 from llm_gateway.policy.model import Decision
 from llm_gateway.tenancy.admin import TenantAdmin
@@ -20,7 +22,7 @@ from llm_gateway.tenancy.model import Tenant
 from llm_gateway.tenancy.ports import TenantStoreUnavailableError
 from llm_gateway.tools.definition_check import PINS_UNAVAILABLE
 from llm_gateway.tools.gateway import ToolGateway
-from llm_gateway.tools.model import ToolSpec
+from llm_gateway.tools.model import ToolResult, ToolSpec
 from tests.support.in_memory_audit_store import InMemoryAuditStore
 from tests.support.in_memory_key_cache import InMemoryKeyCache
 from tests.support.in_memory_pin_store import InMemoryPinStore
@@ -79,9 +81,14 @@ class CountingUpstreams(FakeUpstreams):
 class LimitedEndpoint:
     """/mcp allowing `burst` requests per tenant, then one more every 10 seconds."""
 
-    def __init__(self, burst: int, admission: Admission | None = None) -> None:
+    def __init__(
+        self,
+        burst: int,
+        shares: TenantShares | None = None,
+        upstreams: CountingUpstreams | None = None,
+    ) -> None:
         self.now = 0.0
-        self.upstreams = CountingUpstreams()
+        self.upstreams = upstreams or CountingUpstreams()
         self.policy = FixedPolicy(Decision.ALLOW)
         self.audit = InMemoryAuditStore()
         self._tenants, self._keys = InMemoryTenantStore(), InMemoryKeyCache()
@@ -91,7 +98,7 @@ class LimitedEndpoint:
         )
         limiter = InMemoryRateLimiter(burst, 0.1, clock=lambda: self.now)
         self._app, self._sessions = build_mcp_app(
-            build_mcp_server(tools, limiter, admission),
+            build_mcp_server(tools, limiter, shares),
             Authenticator(self._tenants, self._keys),
         )
 
@@ -234,15 +241,18 @@ async def test_a_refused_call_does_not_list_upstream_tools_or_log_a_traceback(
     assert caplog.records == []  # a flood of refusals must not become a flood of logs
 
 
+def some_shares(total: int, shed: list[str]) -> TenantShares:
+    return TenantShares(Admission(LoopLag()), total, on_refused=shed.append)
+
+
 async def test_a_rate_limited_call_takes_no_place_from_other_tenants() -> None:
-    shed: list[None] = []
-    full = Admission(LoopLag(), AdmissionLimits(max_in_flight=0), lambda: shed.append(None))
-    async with LimitedEndpoint(burst=1, admission=full).running() as client:
+    shed: list[str] = []
+    async with LimitedEndpoint(burst=1, shares=some_shares(0, shed)).running() as client:
         await answer(client, CALL_TOOL)
         refused = await answer(client, CALL_TOOL)
 
     assert "Rate limit" in refusal(refused)
-    assert len(shed) == 1  # only the first call got as far as admission
+    assert shed == ["tool_call"]  # only the first call got as far as admission
 
 
 async def test_with_the_pin_store_down_a_listing_is_an_error_not_an_empty_list(
@@ -258,3 +268,68 @@ async def test_with_the_pin_store_down_a_listing_is_an_error_not_an_empty_list(
     assert refusal(called) == f"{PINS_UNAVAILABLE} The call was not sent."
     assert endpoint.upstreams.calls == []
     assert "Traceback" not in caplog.text
+
+
+class SlowUpstreams(CountingUpstreams):
+    """Calls and listings start, then wait for `finish`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.finish = anyio.Event()
+        self._started = anyio.Semaphore(0)
+        self._seen = 0
+
+    async def list_tools(self, tenant: Tenant) -> Sequence[ToolSpec]:
+        await self._work()
+        return await super().list_tools(tenant)
+
+    async def call(self, *args: Any) -> ToolResult:
+        await self._work()
+        return await super().call(*args)
+
+    async def _work(self) -> None:
+        self._started.release()
+        await self.finish.wait()
+
+    async def busy_with(self, count: int) -> None:
+        while self._seen < count:
+            await self._started.acquire()
+            self._seen += 1
+
+
+@pytest.mark.parametrize("request_", [CALL_TOOL, LIST_TOOLS], ids=["calls", "listings"])
+async def test_a_tenant_at_its_share_is_told_to_retry_and_another_is_served(
+    request_: dict[str, Any],
+) -> None:
+    shed: list[str] = []
+    upstreams = SlowUpstreams()
+    endpoint = LimitedEndpoint(burst=9, shares=some_shares(4, shed), upstreams=upstreams)
+    async with endpoint.running() as noisy, endpoint.client("globex") as quiet:
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tasks:
+                for _ in range(2):
+                    tasks.start_soon(answer, noisy, request_)
+                await upstreams.busy_with(2)
+
+                refused_call = await answer(noisy, CALL_TOOL)
+                refused_listing = await answer(noisy, LIST_TOOLS)
+                tasks.start_soon(answer, quiet, request_)
+                await upstreams.busy_with(3)  # the quiet tenant's work began
+                upstreams.finish.set()
+        after = await answer(noisy, CALL_TOOL)
+
+    message = "Too many of this tenant's calls are running. Retry in "
+    assert refusal(refused_call).startswith(message)
+    assert refused_listing["error"]["message"].startswith(message)
+    assert refused_listing["error"]["data"]["retry_after_s"] in {1, 2, 3}
+    assert shed == ["tenant_share", "tenant_share"]
+    assert not after["result"]["isError"]
+
+
+async def test_a_call_whose_lookup_was_refused_a_place_is_refused_too() -> None:
+    endpoint = LimitedEndpoint(burst=9, shares=some_shares(0, []))
+    async with endpoint.running() as client:
+        body = await self_contained_call(client)
+
+    assert "at capacity" in refusal(body)
+    assert (endpoint.upstreams.listings, endpoint.upstreams.calls) == (0, [])

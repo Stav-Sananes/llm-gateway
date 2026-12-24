@@ -103,7 +103,7 @@ class GatewayMetrics:
         )
         self.requests_shed = Counter(
             "gateway_requests_shed",
-            "Requests refused because this process was too busy (loop lag or in-flight cap)",
+            "Requests refused: this process was too busy, or their tenant used its share",
             ["kind"],
             registry=registry,
         )

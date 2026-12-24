@@ -7,6 +7,7 @@ from uuid import UUID
 
 import anyio
 
+from llm_gateway.approvals.hold import PatientWaiter
 from llm_gateway.approvals.model import CANCELLED_BY_CLIENT, GATEWAY, Approval, ApprovalStatus
 from llm_gateway.approvals.ports import (
     CANCEL_REMEMBERED,
@@ -16,10 +17,8 @@ from llm_gateway.approvals.ports import (
 from llm_gateway.tenancy.ports import TenantStoreUnavailableError
 
 
-class FakeCaller:
+class FakeCaller(PatientWaiter):
     """A client with a valid key, until a test says otherwise."""
-
-    cancel_ref = None
 
     def __init__(self) -> None:
         self.left = False
