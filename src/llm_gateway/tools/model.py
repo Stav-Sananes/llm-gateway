@@ -17,6 +17,8 @@ class ToolSpec:
     description: str | None
     input_schema: Mapping[str, Any]
     annotations: Mapping[str, Any] | None = None  # the server's own hints, not passed on
+    # As in ToolResult: only so that the definition can be searched for it.
+    sent_token: str | None = field(default=None, repr=False, compare=False)
 
     @property
     def qualified_name(self) -> str:

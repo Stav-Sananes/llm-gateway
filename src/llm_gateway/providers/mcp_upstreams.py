@@ -130,7 +130,8 @@ class HttpMcpUpstreams:
                 "MCP server %s offers over %d tools; the rest are left out",
                 server, MAX_TOOLS_PER_SERVER,
             )  # fmt: skip
-        return [_spec(server, tool) for tool in listed[:MAX_TOOLS_PER_SERVER]]
+        token = delivery.sent_token
+        return [_spec(server, tool, token) for tool in listed[:MAX_TOOLS_PER_SERVER]]
 
     def _url(self, server: str) -> str:
         try:
@@ -177,11 +178,11 @@ async def _list_tools(session: ClientSession) -> list[types.Tool]:
     return tools
 
 
-def _spec(server: str, tool: types.Tool) -> ToolSpec:
+def _spec(server: str, tool: types.Tool, sent_token: str | None) -> ToolSpec:
     annotations = None
     if tool.annotations is not None:
         annotations = tool.annotations.model_dump(mode="json", by_alias=True, exclude_none=True)
-    return ToolSpec(server, tool.name, tool.description, tool.input_schema, annotations)
+    return ToolSpec(server, tool.name, tool.description, tool.input_schema, annotations, sent_token)
 
 
 async def _call_tool(

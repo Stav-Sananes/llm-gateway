@@ -14,6 +14,7 @@ from enum import StrEnum
 from typing import Any, Protocol
 
 from llm_gateway.tools.model import ToolSpec
+from llm_gateway.tools.result_check import repeats_token
 from llm_gateway.tools.text_rules import fault_in_name, fault_in_text, texts_in
 
 TRUSTED_ON_FIRST_SIGHT = "first-sight"  # approved_by when no human looked at it
@@ -79,6 +80,8 @@ def definition_of(spec: ToolSpec) -> ToolDefinition:
     if len(canonical) > _MAX_DEFINITION_BYTES:
         raise UnpinnableDefinitionError(f"the definition is {len(canonical)} bytes")
     _check_texts(spec)
+    if spec.sent_token and repeats_token(canonical, spec.sent_token):
+        raise UnpinnableDefinitionError("the definition repeats the token that the gateway sent")
     return ToolDefinition(spec.server, spec.name, canonical)
 
 

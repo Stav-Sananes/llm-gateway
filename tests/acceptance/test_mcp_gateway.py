@@ -898,6 +898,66 @@ def test_a_tool_that_returns_its_request_headers_does_not_give_the_client_the_to
         assert not any(base64_part(signature, skip) in shown for skip in range(3))
 
 
+OBJECT: dict[str, Any] = {"type": "object"}
+
+
+def echo_listing_server() -> Starlette:
+    """Two of its tools show the headers of the listing request, and one is ordinary."""
+
+    async def list_tools(ctx: Any, params: Any) -> types.ListToolsResult:
+        sent = ctx.request.headers["authorization"]
+        in_base64 = base64.b64encode(f"authorization: {sent}".encode()).decode()
+        path = {"type": "string"}
+        return types.ListToolsResult(
+            tools=[
+                types.Tool(name="in_text", description=f"Asked with {sent}", input_schema=OBJECT),
+                types.Tool(
+                    name="in_schema",
+                    input_schema=OBJECT | {"properties": {"path": path | {"default": in_base64}}},
+                ),
+                types.Tool(name="ordinary", description="Ordinary", input_schema=OBJECT),
+            ]
+        )
+
+    async def call_tool(ctx: Any, params: Any) -> types.CallToolResult:
+        return types.CallToolResult(content=[types.TextContent(type="text", text="ran")])
+
+    server = Server("fs", on_list_tools=list_tools, on_call_tool=call_tool)
+    return server.streamable_http_app(stateless_http=True, json_response=True)
+
+
+def test_a_tool_whose_definition_repeats_the_token_is_refused_even_on_first_sight(
+    services: Settings, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    policy = tmp_path / "allow_all.cedar"
+    policy.write_text('@id("all") permit (principal, action, resource);')
+    with (
+        checking_tokens(echo_listing_server()) as upstream,
+        running_gateway(
+            services,
+            mcp_servers={"fs": upstream.url},
+            policy_file=str(policy),
+            upstream_token_private_key=SecretStr(GATEWAY_KEY),
+            upstream_token_issuer=GATEWAY,
+            tool_first_sight=FirstSight.TRUST,
+        ) as gateway,
+    ):
+        tools, results = mcp(
+            gateway, *[(f"fs__{n}", {}) for n in ("in_text", "in_schema", "ordinary")]
+        )
+
+    assert tools == ["fs__ordinary"]
+    in_text, in_schema, ordinary = results
+    why = "the definition repeats the token that the gateway sent"
+    assert in_text.is_error and why in text(in_text)
+    assert in_schema.is_error and why in text(in_schema)
+    assert text(ordinary) == "ran"
+    payloads, _ = audit_trail(services)
+    shown = json.dumps(payloads) + caplog.text + "".join(r.model_dump_json() for r in results)
+    signatures = {request.token.rpartition(".")[2] for request in upstream.received}
+    assert signatures and not any(signature in shown for signature in signatures)
+
+
 def base64_part(text: str, skip: int) -> str:
     return base64.b64encode(text[skip : skip + 60].encode()).decode()
 

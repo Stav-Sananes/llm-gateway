@@ -109,6 +109,8 @@ A person can miss what can't be seen, and a client can break on an odd name. So 
 | Name | Only `A-Z a-z 0-9 _ - .`, and `server__tool` has at most 128 characters. Both are what the [MCP specification](https://modelcontextprotocol.io/specification/2026-07-28/server/tools#tool-names) (2026-07-28) recommends. Letters from other alphabets that look like Latin ones are out. |
 | Each text: the description, and every key and string value in the input schema | At most 16,384 characters. No hidden characters. |
 
+A definition that repeats the token which the gateway sent with `tools/list` is refused too, in the same forms as in a result (see "Credentials in results"). In `trust` mode clients would otherwise get it on first sight, and in `hold` mode it would be stored and printed for the person who reviews it.
+
 **Hidden characters** are control characters, direction overrides and isolates, tag letters, fillers, soft hyphens and the like. Tabs and line breaks are fine. Some invisible characters have a real use, and are accepted only there: joiners next to a character that isn't ASCII (Persian, Hindi, Khmer, emoji), emoji styles after an emoji or a keycap digit, direction marks in a text with Hebrew or Arabic letters, and the tag letters in the flags of England, Scotland and Wales. Two in a row are refused, except after an emoji style.
 
 **Why is a tool missing?** If it isn't in `tools list` either, look in the gateway's log for `tool "…" of … is refused: …`, or call the tool: the answer has the same reason. The fix is on the server's side.

@@ -102,6 +102,11 @@ def check_result(result: ToolResult) -> CheckedResult:
     return CheckedResult(cleaned, dict(cleaner.replaced))
 
 
+def repeats_token(text: str, token: str) -> bool:
+    """Whether the text holds this token, in one of the forms that are found in a result."""
+    return any(form in text for form, _ in _forms(token))
+
+
 def marker(kind: str) -> str:
     """What stands in for a value. It holds nothing that JSON would have to escape, so JSON
     inside a string stays valid. A server can write the same text: see design note 08."""
