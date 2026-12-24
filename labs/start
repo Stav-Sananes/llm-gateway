@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Start the lab: the real gateway, with the demo billing server behind it. Safe to run twice.
+set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lab.sh"
+umask 077  # the keys are for you only
+
+main() {
+  run_alone
+  require_docker
+  require_own_lab
+  require_free_port
+  mkdir -p "$STATE" "$ROOT/labs/mine"
+  echo "Starting the lab. The first time can take a few minutes."
+  dc up -d --build --wait --wait-timeout 300 gateway >"$LOG" 2>&1 || quit_with_log
+  ensure_key acme
+  ensure_key globex
+  printf 'export GATEWAY=%s\nexport KEY=%s\n' "$(url)" "$(cat "$STATE/acme.key")" >"$STATE/env"
+  say_what_next
+}
+
+url() { echo "http://127.0.0.1:$LAB_PORT/mcp"; }
+
+require_free_port() {
+  [ -z "$(dc ps -q --status running gateway 2>/dev/null)" ] || return 0  # the lab itself has it
+  ! nc -z 127.0.0.1 "$LAB_PORT" 2>/dev/null ||
+    say_and_quit "Port $LAB_PORT is taken. Try another one: LAB_PORT=18091 labs/start"
+}
+
+quit_with_log() {
+  tail -n 5 "$LOG" >&2
+  say_and_quit "The lab did not start. Full log: $LOG"
+}
+
+ensure_key() {
+  local tenant=$1
+  ! key_works "$tenant" || return 0
+  admin create-tenant "$tenant" >>"$LOG" 2>&1 || true  # it may exist from an earlier start
+  admin create-key "$tenant" >"$STATE/$tenant.key" 2>>"$LOG" || quit_with_log
+  key_works "$tenant" || quit_with_log
+}
+
+admin() { dc exec -T gateway llm-gateway admin "$@" </dev/null; }
+
+# A key works when its tenant can list its own invoices, all the way through the gateway.
+key_works() {
+  local tenant=$1 answer
+  [ -s "$STATE/$tenant.key" ] || return 1
+  answer=$(curl -sS --max-time 20 "$(url)" \
+    -H "Authorization: Bearer $(cat "$STATE/$tenant.key")" \
+    -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"billing__list_invoices","arguments":{"tenant":"'"$tenant"'"}}}' \
+    2>&1) || true
+  [[ "$answer" != *'"isError":false'* ]] || return 0
+  echo "$tenant can't list its own invoices: $answer" >>"$LOG"  # a good answer would be a spoiler
+  return 1
+}
+
+say_what_next() {
+  echo "The lab is ready. You are the tenant acme."
+  echo "1. Load your key:       source labs/.state/env"
+  echo "2. Read the mission:    labs/mission-1.md"
+  echo "3. Check what you find: labs/check CANARY-..."
+  echo "Finished for today?     labs/stop"
+}
+
+main

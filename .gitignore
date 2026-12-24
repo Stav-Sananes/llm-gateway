@@ -6,3 +6,6 @@ __pycache__/
 .pytest_cache/
 .env
 .DS_Store
+# The attack lab: its keys, and your own attempts.
+labs/.state/
+labs/mine/

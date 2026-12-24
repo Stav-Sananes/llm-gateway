@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Stop the lab and remove what labs/start made. Your own files in labs/mine stay.
+set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lab.sh"
+
+main() {
+  run_alone
+  require_docker
+  require_own_lab
+  local output
+  output=$(dc down -v 2>&1) || say_and_quit "$output"
+  remove_images
+  rm -f "$STATE/env" "$STATE/acme.key" "$STATE/globex.key" "$LOG"
+  rmdir "$STATE" "$ROOT/labs/mine" 2>/dev/null || true  # only when empty
+  echo "The lab is stopped and removed."
+}
+
+remove_images() {
+  local image
+  for image in "${IMAGES[@]}"; do
+    ! docker image inspect "$image" >/dev/null 2>&1 || docker image rm "$image" >/dev/null
+  done
+}
+
+main

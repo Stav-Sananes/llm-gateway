@@ -1,4 +1,5 @@
-# The fake LLM on its own, for load and chaos runs. Build from the repo root:
+# The fake LLM on its own, for load and chaos runs. The attack lab (labs/) runs the demo billing
+# server from this same image. Build from the repo root:
 #   docker build -f harness/Dockerfile -t llm-gateway-fake-llm .
 FROM ghcr.io/astral-sh/uv:0.11.7 AS uv
 

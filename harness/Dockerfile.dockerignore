@@ -3,3 +3,4 @@
 !pyproject.toml
 !uv.lock
 !harness/*.py
+!harness/demo_mcp/*.py

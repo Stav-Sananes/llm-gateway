@@ -1,0 +1,52 @@
+# The attack lab, on top of the main compose.yaml. Start it with labs/start, not by hand.
+x-postgres-check: &postgres_check
+  # Over TCP: while Postgres sets itself up it answers on its socket only, and then restarts.
+  test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "gateway"]
+  interval: 1s
+  retries: 60
+
+services:
+  gateway:
+    image: llm-gateway:gwlab
+    ports: !override ["127.0.0.1:${LAB_PORT:-18090}:8080"]
+    environment:
+      GATEWAY_CACHE_ENABLED: "false"
+      GATEWAY_TRACING_ENABLED: "false"
+      GATEWAY_MCP_SERVERS: '{"billing": "http://billing:8000/mcp"}'
+      GATEWAY_POLICY_FILE: /etc/gateway/policy.cedar
+    volumes: ["./labs/policy.cedar:/etc/gateway/policy.cedar:ro"]
+    healthcheck: {interval: 1s, retries: 60}
+    depends_on: !override
+      migrate: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+      billing: {condition: service_healthy}
+
+  migrate:
+    image: llm-gateway:gwlab
+
+  postgres:
+    ports: !reset []
+    healthcheck: *postgres_check
+
+  redis:
+    ports: !reset []
+
+  billing:
+    build: {context: ., dockerfile: harness/Dockerfile}
+    image: llm-gateway-harness:gwlab
+    command: ["python", "-m", "harness.demo_mcp"]
+    environment:
+      DEMO_MCP_HOST: 0.0.0.0
+      DEMO_MCP_DATABASE_URL: postgresql+asyncpg://gateway:gateway@billing-db:5432/billing
+    depends_on:
+      billing-db: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('localhost', 8000))"]
+      interval: 1s
+      retries: 60
+
+  # Its own database: a real billing service would not share the gateway's.
+  billing-db:
+    image: postgres:18.6-alpine
+    environment: {POSTGRES_USER: gateway, POSTGRES_PASSWORD: gateway, POSTGRES_DB: billing}
+    healthcheck: *postgres_check

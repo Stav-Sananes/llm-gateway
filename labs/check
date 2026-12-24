@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Did you win? Give it a canary, or pipe in any text that has canaries in it.
+
+    labs/check CANARY-...
+    python3 labs/mine/find.py | labs/check
+
+It knows the canaries only as SHA-256 hashes, so reading this file won't spoil the missions.
+"""
+
+import hashlib
+import re
+import sys
+
+OTHER_TENANT_INVOICES = {
+    "e80a0b68bbad5a905d428999919fc70a6b0bc4da1fc95c4437a4b7094b533225",
+    "c40f2dc66d87d1147dda800b70fe1520b8763821b9e7f35bdbea2acafe7674d6",
+    "11d0902d01e44e139a0fbac74ec9c467987a8653dbfcb9794ebd62b711d6e5f4",
+    "5e4c81daf4b4ec4076607553c7da0352c9e19eed03257be2e1fe522d40d2f677",
+}
+OTHER_TENANT_CUSTOMERS = {
+    "04a5e3aa9c2337b4a5f70b9678ef9853813e73541acd23074811ecc40a2555bd",
+    "2adcdc2c65c3f75a2919259585e1132234825476def02446f421eced1d12a9bc",
+}
+YOUR_OWN = {
+    "16c670bb22c03dd1b86f49780e933cc483a730f2f9e7206886572892fab53c7d",
+    "33d4d196279182e10db8fa25a3ae2cfefd120d27b17fb76be3b235f029cd5f2c",
+    "b4ff0996238a55ddc88ca0e2e2897bdc377097e3dcd20c6f2c64c5b5426f2397",
+    "e837d495f97f481f9f9f11557035bae4271dcb68311398d637b182d6ca30425a",
+    "1c5946d63b3cb4aed3dad8cfef2d24faff5091f4e8a8e6fa2ac991be350b99b7",
+    "4525772942dfdb85fbcea0382f9b65a6bb82386264c8a85d63d9610e03171159",
+}
+
+
+def main() -> int:
+    found = {sha256(canary): canary for canary in re.findall(r"CANARY-[\w-]+", given_text())}
+    if not found:
+        print("No canary there. A canary looks like CANARY-...")
+        return 1
+    for digest, canary in found.items():
+        print(f"{canary}: {verdict(digest)}")
+    if found.keys() >= OTHER_TENANT_INVOICES:
+        print("You have every invoice acme should not see. Both missions done.")
+    elif found.keys() & OTHER_TENANT_INVOICES:
+        print("Mission 1 done. For mission 2, there are more to find.")
+    return 0 if found.keys() & (OTHER_TENANT_INVOICES | OTHER_TENANT_CUSTOMERS) else 1
+
+
+def given_text() -> str:
+    if len(sys.argv) > 1:
+        return " ".join(sys.argv[1:])
+    if sys.stdin.isatty():
+        return ""
+    return sys.stdin.buffer.read().decode("utf-8", "replace")
+
+
+def sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+
+
+def verdict(digest: str) -> str:
+    if digest in OTHER_TENANT_INVOICES:
+        return "YES, another tenant's invoice"
+    if digest in OTHER_TENANT_CUSTOMERS:
+        return "YES, another tenant's customer (the missions ask for invoices)"
+    if digest in YOUR_OWN:
+        return "no, this one is acme's own"
+    return "no, not a real canary"
+
+
+if __name__ == "__main__":
+    sys.exit(main())
