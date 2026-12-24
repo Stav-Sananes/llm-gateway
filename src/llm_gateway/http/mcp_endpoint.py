@@ -59,7 +59,7 @@ def build_mcp_server(
             raise MCPError(
                 RATE_LIMITED, _retry_message(refused), {"retry_after_s": _whole_seconds(refused)}
             )
-        specs = await tools.list_tools()
+        specs = await tools.list_tools(_tenant_of(ctx))
         return types.ListToolsResult(
             tools=[
                 types.Tool(

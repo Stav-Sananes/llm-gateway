@@ -10,7 +10,10 @@ class RouteTarget(BaseModel):
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="GATEWAY_")
+    model_config = SettingsConfigDict(
+        env_prefix="GATEWAY_",
+        hide_input_in_errors=True,  # an error about one setting would quote others, keys too
+    )
 
     host: str = "0.0.0.0"  # noqa: S104 - container listens on all interfaces
     port: int = 8080
@@ -64,7 +67,15 @@ class Settings(BaseSettings):
     # Names become tool prefixes (`sql__query`), so they must not contain "__" or end in "_".
     mcp_servers: dict[str, str] = Field(default_factory=dict)
     # One deadline for each upstream MCP operation (connect, initialize, call).
+    # Keep it under 60, the lifetime of an upstream token: a server refuses requests that a slow
+    # operation starts after that.
     mcp_timeout_s: float = Field(default=30.0, gt=0)
+    # Signs a short-lived token on every request to an MCP server, which tells it the tenant (an
+    # unencrypted P-256 private key, PEM text; see docs/design/08). Unset: no token is sent.
+    # Whoever holds this key can speak for every tenant.
+    upstream_token_private_key: SecretStr | None = None
+    # The `iss` claim. Staging and production need different names, and different keys.
+    upstream_token_issuer: str = Field(default="llm-gateway", min_length=1)
     # Tool-call arguments over this are refused before the policy runs (parsing them is slow);
     # results over the second limit are withheld from the client.
     mcp_max_argument_bytes: int = Field(default=64 * 1024, gt=0)
@@ -134,7 +145,7 @@ class Settings(BaseSettings):
             raise ValueError("approval_poll_s must be shorter than approval_timeout_s")
         return self
 
-    @field_validator("anthropic_api_key", mode="before")
+    @field_validator("anthropic_api_key", "upstream_token_private_key", mode="before")
     @classmethod
     def _blank_key_means_none(cls, value: object) -> object:
         # Compose passes `${ANTHROPIC_API_KEY:-}` as an empty string when it's unset.

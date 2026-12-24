@@ -17,6 +17,7 @@ MCP client ──POST /mcp (Streamable HTTP, Bearer gw_…)──► _BearerAuth
            DENY              → error result "Denied by policy: <ids>"
            REQUIRE_APPROVAL  → error result (the approval hold is step 9)
            ALLOW             → HttpMcpUpstreams.call ─► upstream MCP server
+                                 with a new signed token: this tenant, this server, 60 seconds
                                  AuditLog.record("tool.call.completed", is_error, result size + SHA-256,
                                                  withheld)   result over 1 MiB → withheld, error result
                                  or "tool.call.failed" (never sent) → error result "<tool> is unavailable.
@@ -45,6 +46,9 @@ MCP client ──POST /mcp (Streamable HTTP, Bearer gw_…)──► _BearerAuth
 | **Stateless Streamable HTTP with JSON responses.** | Any replica can serve any request; no sticky sessions, no session store. | Stateful sessions: a replica restart drops every client. |
 | **Bearer auth in an ASGI layer in front of the SDK**, same keys and cache as the chat API. | One identity for both front doors; unauthenticated requests never reach MCP parsing. | Per-handler auth: easy to forget on a new method. |
 | **One short-lived upstream session per operation**, bounded by one deadline (`GATEWAY_MCP_TIMEOUT_S`, 30 s; connect 2 s). Unreachable servers are left out of `tools/list`. | Nothing to reconnect after an upstream restart; a hung server costs at most the deadline (Release It: Timeouts). One dead server must not hide every other server's tools. | Long-lived sessions: reconnect logic, and a stuck session blocks every call. |
+| **Tell each server the tenant with a signed token** (`Authorization: Bearer`, a JWT signed with ES256; `providers/upstream_jwt.py`). The tenant comes only from the caller's API key. The client's own key is never passed on. | Without it a server can't tell tenants apart, so any tenant's call can reach any tenant's data. A server can check a token but not make one. | A plain `X-Tenant` header: anyone who reaches the server can write it. Passing the client's key on: the MCP spec forbids it, and the server could act as that client. |
+| **One token per operation, made when the operation starts**, for one server (`aud` is its URL exactly as in `GATEWAY_MCP_SERVERS`). `tools/list` carries one too. | An approval can take 50 s, so a token made before it could expire while waiting. A server that gets a token can't use it at another server. A server that demands a token demands it for listing too. | One token per tenant, reused: it lives longer, and works in more places. |
+| **Refuse every redirect from an upstream** (cause: `RedirectRefusedError`). | The token and the arguments are meant for the configured URL only. A redirect usually means that the URL in `GATEWAY_MCP_SERVERS` is not the final one, for example a missing slash: fix it there, since the token's `aud` must match it anyway. | The SDK's own rule, which follows a redirect on the same scheme, host and port: safe today, but it can change with an update, and our delivery tracking doesn't cover the second request. |
 
 ## Configuration
 
@@ -55,8 +59,21 @@ GATEWAY_MCP_MAX_ARGUMENT_BYTES=65536
 GATEWAY_MCP_MAX_RESULT_BYTES=1048576
 GATEWAY_MCP_RATE_LIMIT_BURST=40       # per tenant: tools/list and tools/call together
 GATEWAY_MCP_RATE_LIMIT_PER_S=10       # refill, in requests per second
+GATEWAY_UPSTREAM_TOKEN_PRIVATE_KEY="$(cat gateway-key.pem)"   # unset: no token, and a warning at startup
+GATEWAY_UPSTREAM_TOKEN_ISSUER=llm-gateway   # the token's `iss`; a different one per environment
 GATEWAY_POLICY_FILE=/etc/gateway/policies.cedar   # unset: the packaged demo policies
 ```
+
+To make a key pair, keep the first file secret and give the second to the MCP servers:
+
+```bash
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out gateway-key.pem
+openssl pkey -in gateway-key.pem -pubout -out gateway-key.pub.pem
+```
+
+Whoever holds the private key can speak for every tenant. Each server checks tokens with the public key, the issuer, and its own URL, which must match `GATEWAY_MCP_SERVERS` to the letter. With a key set, those URLs may not hold a user name or password: the HTTP client would send that in the `Authorization` header in place of the token.
+
+Keep `GATEWAY_MCP_TIMEOUT_S` under 60. One operation is several requests with the same token, and a server refuses any that arrive after the token expired (60 s, plus 5 s for clocks that disagree). A tool call that was accepted in time can run longer. If the token expires during the setup, the client hears "not sent". If it expires just before the call itself, the server refuses the call, but the client hears "may have run".
 
 The MCP rate limit has its own bucket, apart from the chat limit (04), and like it falls back to a bucket per replica while Redis is down. It is checked before admission, the policy, the audit chain and the upstreams. A refused call is an `isError` result that says how many seconds to wait. A refused listing is a JSON-RPC error (`-32010`, with `data.retry_after_s`), because an empty list would mean "no tools".
 
@@ -69,6 +86,8 @@ The MCP rate limit has its own bucket, apart from the chat limit (04), and like 
 - **The result cap applies after the result is received**: an upstream can still make the gateway hold a big response in memory once. A byte limit on the upstream HTTP stream would stop it earlier.
 - **DNS-rebinding protection is off** in the SDK's transport (`security_settings=None`). Bearer auth already blocks a browser without the key; set allowed hosts in the deploy config (step 10).
 - **An upstream's JSON-RPC error reaches the client as a code only**, reported as "may have run". The SDK uses the same error type for errors it makes up itself (a bad status, a cut stream), so the two can't be told apart.
+- **A token can be used twice** until it expires, by anyone who can read the traffic, at the same server and for the same tenant. Use TLS outside one machine. A server can remember token ids, but only on the tool call, because one operation sends its token several times.
+- **A tool that returns its own request headers gives the client the token.** That client could then call the server directly for a minute, as its own tenant, past the policy and the audit chain. Don't put such a tool behind the gateway.
 - **Only tools**: resources, prompts and sampling from upstream servers aren't aggregated.
 - **Demo servers** (the SQL server in a read-only transaction, the filesystem server confined to `/sandbox`) and their Compose wiring come with the demo in step 10; tests use fake servers in `harness/fake_mcp.py`.
 

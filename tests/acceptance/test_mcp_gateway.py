@@ -3,9 +3,11 @@
 import asyncio
 import contextlib
 import json
+import logging
 import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -15,6 +17,7 @@ import pytest
 from mcp import ClientSession, types
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared._httpx_utils import create_mcp_http_client
+from pydantic import SecretStr
 from sqlalchemy import select
 
 from harness.fake_mcp import (
@@ -32,8 +35,11 @@ from llm_gateway.main import build_app, build_engine
 from llm_gateway.storage.audit_store import PostgresAuditStore
 from llm_gateway.storage.tables import approvals as approvals_table
 from llm_gateway.storage.tenant_store import PostgresTenantStore
+from llm_gateway.tenancy.upstream_token import TOKEN_LIFETIME_S
 from tests.support.backing_services import new_api_key
 from tests.support.servers import serving
+from tests.support.token_checking import TokenCheckingServer, checking_tokens
+from tests.unit.test_upstream_jwt import GATEWAY, GATEWAY_KEY, new_private_pem, secret_lines
 
 CLIENT_TIMEOUT_S = 15  # a broken gateway deadline fails the test instead of hanging it
 MCP_HEADERS = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
@@ -457,3 +463,94 @@ def test_a_rate_limited_call_reaches_neither_the_upstream_nor_the_audit_chain(
     payloads, verification = audit_trail(services)
     assert verification.ok
     assert [p["action"] for p in payloads] == ["tool.call.decided", "tool.call.completed"]
+
+
+# The upstream is told which tenant is calling, by a signed token.
+
+
+@contextmanager
+def tenant_aware_gateway(
+    services: Settings, meet: int = 1, key: str = GATEWAY_KEY
+) -> Iterator[tuple[Gateway, TokenCheckingServer]]:
+    """A gateway in front of one server, `fs`, that refuses requests without a valid token."""
+    log = McpCallLog()
+    with (
+        checking_tokens(create_fake_fs_server(log), meet) as upstream,
+        running_gateway(
+            services,
+            mcp_servers={"fs": upstream.url},
+            upstream_token_private_key=SecretStr(key),
+            upstream_token_issuer=GATEWAY,
+        ) as gateway,
+    ):
+        yield Gateway(gateway.url, gateway.api_key, McpCallLog(), log), upstream
+
+
+def write_a_file(
+    gateway: Gateway, api_key: str, path: str, headers: dict[str, str] | None = None
+) -> httpx.Response:
+    params = {"name": "fs__write_file", "arguments": {"path": path, "content": "x"}}
+    return httpx.post(
+        gateway.url,
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
+        headers=MCP_HEADERS | {"Authorization": f"Bearer {api_key}"} | (headers or {}),
+        timeout=CLIENT_TIMEOUT_S,
+    )
+
+
+def test_an_upstream_sees_the_right_tenant_for_calls_that_overlap(services: Settings) -> None:
+    with tenant_aware_gateway(services, meet=8) as (gateway, upstream):
+        keys = {"acme": gateway.api_key, "globex": new_api_key(services, "globex")}
+        callers = ["acme", "globex"] * 4
+        with ThreadPoolExecutor(len(callers)) as pool:
+            responses = list(
+                pool.map(
+                    lambda name: write_a_file(gateway, keys[name], f"/sandbox/{name}"), callers
+                )
+            )
+
+    assert not any(r.json()["result"]["isError"] for r in responses)
+    seen = [
+        (r.caller and r.caller.tenant.name, r.message["params"]["arguments"]["path"])
+        for r in upstream.tool_calls
+    ]
+    assert sorted(seen) == sorted((name, f"/sandbox/{name}") for name in callers)
+
+
+def test_a_held_call_gets_its_token_after_the_approval_and_for_the_tenant_that_asked(
+    services: Settings, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with tenant_aware_gateway(services) as (gateway, upstream):
+        new_api_key(services, "globex")
+        thread, results = held_call(gateway)
+        approval_id = waiting_approval(capsys)
+        time.sleep(1.1)  # tokens are dated in whole seconds
+        approved_at = int(time.time())
+        approvals(capsys, "approve", approval_id, "--by", "globex", "--yes")
+        thread.join(timeout=CLIENT_TIMEOUT_S)
+
+    assert not results[0].is_error
+    [call] = upstream.tool_calls
+    assert call.caller is not None and call.caller.tenant.name == "acme"
+    assert call.caller.expires_at - TOKEN_LIFETIME_S >= approved_at
+
+
+@pytest.mark.parametrize("key", [GATEWAY_KEY, new_private_pem()], ids=["accepted", "refused"])
+def test_the_token_and_the_keys_reach_only_the_upstream(
+    services: Settings, caplog: pytest.LogCaptureFixture, key: str
+) -> None:
+    forged = {"X-Tenant": "globex", "X-Tenant-Id": "globex", "Forwarded": "for=globex"}
+    with caplog.at_level(logging.DEBUG), tenant_aware_gateway(services, key=key) as (gw, upstream):
+        response = write_a_file(gw, gw.api_key, "/sandbox/a", forged)
+
+    assert response.json()["result"]["isError"] is (key != GATEWAY_KEY)
+    tokens = {r.token for r in upstream.received}
+    assert tokens and all(tokens)
+    payloads, _ = audit_trail(services)
+    shown = caplog.text + response.text + str(response.headers) + json.dumps(payloads)
+    assert (
+        "HTTP Request: POST" in shown and "tool.call.decided" in shown
+    )  # looking in the right place
+    assert not any(secret in shown for secret in [*tokens, *secret_lines(key)])
+    received = str([(r.headers.items(), r.message) for r in upstream.received])
+    assert gw.api_key not in received and "globex" not in received

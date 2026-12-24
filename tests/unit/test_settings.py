@@ -24,8 +24,22 @@ def test_budgets_can_be_switched_off() -> None:
     assert Settings(token_budget_per_day=None).token_budget_per_day is None
 
 
-def test_a_blank_anthropic_key_means_anthropic_is_off() -> None:
-    assert Settings.model_validate({"anthropic_api_key": ""}).anthropic_api_key is None
+@pytest.mark.parametrize("field", ["anthropic_api_key", "upstream_token_private_key"])
+def test_a_blank_key_means_the_feature_is_off(field: str) -> None:
+    assert getattr(Settings.model_validate({field: ""}), field) is None
+
+
+def test_the_signing_key_is_in_neither_the_repr_nor_the_error_about_another_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    values = {"upstream_token_private_key": "hunter2"}
+
+    settings = Settings.model_validate(values)
+    monkeypatch.setenv("GATEWAY_APPROVAL_POLL_S", "99")
+    with pytest.raises(ValidationError) as raised:
+        Settings.model_validate(values)
+
+    assert not any("hunter2" in text for text in (repr(settings), str(settings), str(raised.value)))
 
 
 def test_approvals_must_poll_more_often_than_they_time_out() -> None:

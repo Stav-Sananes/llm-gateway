@@ -65,9 +65,9 @@ class CountingUpstreams(FakeUpstreams):
         super().__init__()
         self.listings = 0
 
-    async def list_tools(self) -> Sequence[ToolSpec]:
+    async def list_tools(self, tenant: Tenant) -> Sequence[ToolSpec]:
         self.listings += 1
-        return await super().list_tools()
+        return await super().list_tools(tenant)
 
 
 class LimitedEndpoint:

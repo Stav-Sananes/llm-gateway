@@ -44,6 +44,7 @@ from llm_gateway.providers.anthropic import AnthropicProvider
 from llm_gateway.providers.embeddings import OpenAICompatibleEmbedder
 from llm_gateway.providers.mcp_upstreams import HttpMcpUpstreams
 from llm_gateway.providers.openai_compatible import OpenAICompatibleProvider
+from llm_gateway.providers.upstream_jwt import JwtUpstreamTokenIssuer
 from llm_gateway.routing.breaker import CircuitBreaker, GuardedProvider
 from llm_gateway.routing.router import Router, Target
 from llm_gateway.storage.approval_store import PostgresApprovalStore
@@ -56,6 +57,7 @@ from llm_gateway.storage.token_budget import RedisTokenBudget
 from llm_gateway.storage.usage_store import PostgresUsageStore
 from llm_gateway.storage.usage_stream import RedisUsageQueue, RedisUsageStream
 from llm_gateway.tenancy.auth import Authenticator
+from llm_gateway.tenancy.upstream_token import UpstreamTokenIssuer
 from llm_gateway.tools.gateway import ToolGateway
 from llm_gateway.tools.model import ToolLimits
 from llm_gateway.usage.ports import UsageQueueUnavailableError, UsageRecorder
@@ -236,6 +238,22 @@ def build_mcp_rate_limiter(settings: Settings, redis: Redis) -> RateLimiter:
     )
 
 
+def build_upstream_tokens(settings: Settings) -> UpstreamTokenIssuer | None:
+    if settings.upstream_token_private_key is None:
+        if settings.mcp_servers:
+            logger.warning(
+                "GATEWAY_UPSTREAM_TOKEN_PRIVATE_KEY is not set: MCP servers are not told which "
+                "tenant a call is for, so they can't keep tenants apart"
+            )
+        return None
+    try:
+        return JwtUpstreamTokenIssuer(
+            settings.upstream_token_issuer, settings.upstream_token_private_key.get_secret_value()
+        )
+    except ValueError as error:
+        raise ValueError(f"GATEWAY_UPSTREAM_TOKEN_PRIVATE_KEY: {error}") from None
+
+
 def build_app(settings: Settings) -> FastAPI:
     tracer_provider = telemetry.install_tracer_provider() if settings.tracing_enabled else None
     upstream_client = build_upstream_client(settings)
@@ -265,7 +283,9 @@ def build_app(settings: Settings) -> FastAPI:
     audit = AuditLog(PostgresAuditStore(engine))
     switches = AuditedSwitches(audit)
     tools = ToolGateway(
-        HttpMcpUpstreams(settings.mcp_servers, settings.mcp_timeout_s),
+        HttpMcpUpstreams(
+            settings.mcp_servers, settings.mcp_timeout_s, build_upstream_tokens(settings)
+        ),
         policy,
         audit,
         ToolLimits(settings.mcp_max_argument_bytes, settings.mcp_max_result_bytes),

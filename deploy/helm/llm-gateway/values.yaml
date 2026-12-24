@@ -14,6 +14,9 @@ imagePullSecrets: []
 # Connection strings and keys. Prefer existingSecret: a Secret you manage, with the keys
 # GATEWAY_DATABASE_URL, GATEWAY_REDIS_URL and, if used, GATEWAY_ANTHROPIC_API_KEY and
 # GATEWAY_QDRANT_API_KEY. When it is empty, the chart creates one from `secrets`.
+# GATEWAY_UPSTREAM_TOKEN_PRIVATE_KEY (PEM; how to make one: docs/design/08) goes in this Secret
+# too, or in one named under extraEnvFrom: `secrets` has no field for it. Without it, MCP
+# servers are not told the tenant. Set UPSTREAM_TOKEN_ISSUER under `config`.
 # Pods don't restart when a Secret changes: after rotating a password or a key, run
 #   kubectl rollout restart deployment -l app.kubernetes.io/instance=<release>
 existingSecret: ""

@@ -70,8 +70,8 @@ class ToolGateway:
         self._limits = limits
         self._hold = hold
 
-    async def list_tools(self) -> Sequence[ToolSpec]:
-        return await self._upstreams.list_tools()
+    async def list_tools(self, tenant: Tenant) -> Sequence[ToolSpec]:
+        return await self._upstreams.list_tools(tenant)
 
     async def call(
         self,
@@ -166,7 +166,7 @@ class ToolGateway:
 
     async def _forward(self, tenant: Tenant, call: ToolCall) -> ToolResult:
         try:
-            result = await self._upstreams.call(call.server, call.tool, call.arguments)
+            result = await self._upstreams.call(tenant, call.server, call.tool, call.arguments)
         except (UnknownToolError, UpstreamUnavailableError) as error:
             logger.warning("tool call %s not sent: %s", call.qualified_name, error)
             await self._record_outcome(tenant, call, "tool.call.failed", {"error": str(error)})

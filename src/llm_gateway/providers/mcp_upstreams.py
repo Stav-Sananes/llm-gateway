@@ -3,6 +3,9 @@
 One short-lived client session per operation: simple, nothing to reconnect, and every
 operation is bounded by one deadline. (A pooled session per server is a later optimisation.)
 
+Each operation carries a new signed token that tells the server which tenant it is for. The
+token and the arguments are meant for the configured URL only, so redirects are refused.
+
 A failed call is reported as never sent only when that is certain. Anything else may have run.
 """
 
@@ -18,6 +21,8 @@ from mcp import ClientSession, MCPError, types
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared._httpx_utils import create_mcp_http_client
 
+from llm_gateway.tenancy.model import Tenant
+from llm_gateway.tenancy.upstream_token import UpstreamTokenIssuer
 from llm_gateway.tools.model import (
     SEPARATOR,
     OutcomeUnknownError,
@@ -34,18 +39,29 @@ _MAX_CAUSE_CHARS = 200  # an MCP error code is the server's to choose
 
 
 class HttpMcpUpstreams:
-    def __init__(self, servers: Mapping[str, str], timeout_s: float) -> None:
+    def __init__(
+        self,
+        servers: Mapping[str, str],
+        timeout_s: float,
+        tokens: UpstreamTokenIssuer | None = None,  # None: servers aren't told the tenant
+    ) -> None:
         if bad := [name for name in servers if not is_valid_server_name(name)]:
             raise ValueError(
                 f"MCP server names must be non-empty, not contain {SEPARATOR!r} "
                 f"and not end in '_': {bad}"
             )
+        if tokens and (bad := [name for name, url in servers.items() if _has_credentials(url)]):
+            raise ValueError(
+                "MCP server URLs must not hold a user name or password when upstream tokens are "
+                f"on: they would replace the token in the Authorization header: {bad}"
+            )
         self._servers = dict(servers)
         self._timeout_s = timeout_s
+        self._tokens = tokens
 
-    async def list_tools(self) -> Sequence[ToolSpec]:
+    async def list_tools(self, tenant: Tenant) -> Sequence[ToolSpec]:
         listed = await asyncio.gather(
-            *(self._tools_of(name) for name in self._servers), return_exceptions=True
+            *(self._tools_of(tenant, name) for name in self._servers), return_exceptions=True
         )
         tools: list[ToolSpec] = []
         for name, result in zip(self._servers, listed, strict=True):
@@ -55,13 +71,15 @@ class HttpMcpUpstreams:
             tools.extend(result)
         return tools
 
-    async def call(self, server: str, tool: str, arguments: Mapping[str, Any]) -> ToolResult:
+    async def call(
+        self, tenant: Tenant, server: str, tool: str, arguments: Mapping[str, Any]
+    ) -> ToolResult:
         url = self._url(server)
         delivery = _Delivery()
         answer: types.CallToolResult | None = None
         try:
             with anyio.fail_after(self._timeout_s):
-                async with self._session(url, delivery) as session:
+                async with self._session(tenant, url, delivery) as session:
                     answer = await _call_tool(session, tool, arguments)
         except Exception as error:
             cause = f"{server}: {delivery.cause_of(error)}"
@@ -78,10 +96,14 @@ class HttpMcpUpstreams:
             structured_content=answer.structured_content,
         )
 
-    async def _tools_of(self, server: str) -> list[ToolSpec]:
-        with anyio.fail_after(self._timeout_s):
-            async with self._session(self._url(server), _Delivery()) as session:
-                listed = await session.list_tools()
+    async def _tools_of(self, tenant: Tenant, server: str) -> list[ToolSpec]:
+        delivery = _Delivery()
+        try:
+            with anyio.fail_after(self._timeout_s):
+                async with self._session(tenant, self._url(server), delivery) as session:
+                    listed = await session.list_tools()
+        except Exception as error:
+            raise UpstreamUnavailableError(delivery.cause_of(error)) from error
         return [ToolSpec(server, t.name, t.description, t.input_schema) for t in listed.tools]
 
     def _url(self, server: str) -> str:
@@ -91,10 +113,15 @@ class HttpMcpUpstreams:
             raise UnknownToolError(f"no MCP server named {server!r}") from None
 
     @asynccontextmanager
-    async def _session(self, url: str, delivery: "_Delivery") -> AsyncIterator[ClientSession]:
+    async def _session(
+        self, tenant: Tenant, url: str, delivery: "_Delivery"
+    ) -> AsyncIterator[ClientSession]:
+        # Made here and not earlier: a call can wait almost a token's lifetime for approval.
+        token = self._tokens.issue(tenant, url) if self._tokens else None
+        headers = {"Authorization": f"Bearer {token}"} if token else None
         timeout = httpx2.Timeout(self._timeout_s, connect=min(self._timeout_s, 2.0))
         async with (
-            create_mcp_http_client(timeout=timeout) as http_client,
+            create_mcp_http_client(headers, timeout) as http_client,
             streamable_http_client(url, http_client=http_client) as (read, write),
             ClientSession(read, write, read_timeout_seconds=self._timeout_s) as session,
         ):
@@ -104,6 +131,10 @@ class HttpMcpUpstreams:
             }
             await session.initialize()
             yield session
+
+
+def _has_credentials(url: str) -> bool:
+    return bool(httpx2.URL(url).userinfo)
 
 
 async def _call_tool(
@@ -118,6 +149,10 @@ async def _call_tool(
     return await session.send_request(types.CallToolRequest(params=params), types.CallToolResult)
 
 
+class RedirectRefusedError(Exception):
+    """The server answered with a redirect. The configured URL must be its final address."""
+
+
 class _Delivery:
     """Watches one session's HTTP traffic to learn how far its tool call got."""
 
@@ -130,6 +165,8 @@ class _Delivery:
             request.extensions["trace"] = self._on_call_progress
 
     async def on_response(self, response: httpx2.Response) -> None:
+        if response.has_redirect_location:
+            raise RedirectRefusedError
         if response.request.method == "POST" and response.status_code >= 400:
             self._refused_with = response.status_code
 

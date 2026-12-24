@@ -1,10 +1,15 @@
 """The MCP upstream adapter, talking real MCP over Streamable HTTP to fake servers."""
 
+import logging
 import time
 from collections.abc import Iterator
+from uuid import UUID
 
 import anyio
+import httpx
 import pytest
+from starlette.responses import JSONResponse, RedirectResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from harness.fake_mcp import (
     LATE_S,
@@ -16,6 +21,7 @@ from harness.fake_mcp import (
     troubled_fs,
 )
 from llm_gateway.providers.mcp_upstreams import HttpMcpUpstreams
+from llm_gateway.tenancy.model import Tenant
 from llm_gateway.tools.model import (
     OutcomeUnknownError,
     ToolResult,
@@ -23,8 +29,11 @@ from llm_gateway.tools.model import (
     UpstreamUnavailableError,
 )
 from tests.support.servers import serving, silent_local_url, unused_local_url
+from tests.support.token_checking import TOKENS, checking_tokens
 
 pytestmark = pytest.mark.anyio
+
+ACME = Tenant(UUID(int=1), "acme")
 
 # Every request to a slow server takes 0.6 s, under the 1 s timeout; a whole operation (three
 # requests) takes 1.8 s, over it.
@@ -51,7 +60,7 @@ def fs_url() -> Iterator[str]:
 async def test_lists_every_servers_tools(sql_url: str, fs_url: str) -> None:
     upstreams = HttpMcpUpstreams({"sql": sql_url, "fs": fs_url}, timeout_s=5)
 
-    names = sorted(spec.qualified_name for spec in await upstreams.list_tools())
+    names = sorted(spec.qualified_name for spec in await upstreams.list_tools(ACME))
 
     assert names == ["fs__move_file", "fs__read_text_file", "fs__write_file", "sql__query"]
 
@@ -59,7 +68,7 @@ async def test_lists_every_servers_tools(sql_url: str, fs_url: str) -> None:
 async def test_an_unreachable_server_is_left_out_of_the_list(sql_url: str) -> None:
     upstreams = HttpMcpUpstreams({"sql": sql_url, "gone": unused_local_url()}, timeout_s=5)
 
-    assert [spec.qualified_name for spec in await upstreams.list_tools()] == ["sql__query"]
+    assert [spec.qualified_name for spec in await upstreams.list_tools(ACME)] == ["sql__query"]
 
 
 async def test_a_call_reaches_the_server_and_comes_back_as_plain_data(
@@ -67,7 +76,7 @@ async def test_a_call_reaches_the_server_and_comes_back_as_plain_data(
 ) -> None:
     upstreams = HttpMcpUpstreams({"sql": sql_url}, timeout_s=5)
 
-    result = await upstreams.call("sql", "query", {"sql": "SELECT 1"})
+    result = await upstreams.call(ACME, "sql", "query", {"sql": "SELECT 1"})
 
     assert sql_log.calls == [("query", {"sql": "SELECT 1"})]
     assert not result.is_error
@@ -78,21 +87,21 @@ async def test_a_call_reaches_the_server_and_comes_back_as_plain_data(
 async def test_a_tool_failing_on_the_server_is_an_error_result_not_an_outage(fs_url: str) -> None:
     upstreams = HttpMcpUpstreams({"fs": fs_url}, timeout_s=5)
 
-    result = await upstreams.call("fs", "read_text_file", {"path": "/nope"})
+    result = await upstreams.call(ACME, "fs", "read_text_file", {"path": "/nope"})
 
     assert result.is_error
 
 
 async def test_an_unknown_server_is_an_unknown_tool() -> None:
     with pytest.raises(UnknownToolError):
-        await HttpMcpUpstreams({}, timeout_s=5).call("nope", "x", {})
+        await HttpMcpUpstreams({}, timeout_s=5).call(ACME, "nope", "x", {})
 
 
 async def test_an_unreachable_server_is_unavailable() -> None:
     upstreams = HttpMcpUpstreams({"gone": unused_local_url()}, timeout_s=5)
 
     with pytest.raises(UpstreamUnavailableError, match=r"^gone: ConnectError$"):
-        await upstreams.call("gone", "x", {})
+        await upstreams.call(ACME, "gone", "x", {})
 
 
 async def test_a_hung_server_is_given_up_on_at_the_deadline() -> None:
@@ -100,7 +109,7 @@ async def test_a_hung_server_is_given_up_on_at_the_deadline() -> None:
     with silent_local_url() as url:
         upstreams = HttpMcpUpstreams({"hung": url}, timeout_s=0.5)
         with pytest.raises(UpstreamUnavailableError):
-            await upstreams.call("hung", "x", {})
+            await upstreams.call(ACME, "hung", "x", {})
 
     assert time.monotonic() - started < 3.0
 
@@ -110,7 +119,7 @@ async def test_a_slow_server_is_given_up_on_at_the_overall_deadline(sql_log: Mcp
         upstreams = HttpMcpUpstreams({"slow": f"{url}/mcp"}, timeout_s=DEADLINE_S)
         started = time.monotonic()
         with pytest.raises(UpstreamUnavailableError):
-            await upstreams.call("slow", "query", {"sql": "SELECT 1"})
+            await upstreams.call(ACME, "slow", "query", {"sql": "SELECT 1"})
 
     assert time.monotonic() - started < DEADLINE_S + 0.4
     assert sql_log.calls == []  # the deadline passed while the session was being set up
@@ -120,7 +129,7 @@ async def test_a_slow_server_is_left_out_of_the_list_at_the_deadline(fs_url: str
     with serving(slowed(create_fake_sql_server(McpCallLog()), SLOW_REQUEST_S)) as url:
         upstreams = HttpMcpUpstreams({"slow": f"{url}/mcp", "fs": fs_url}, timeout_s=DEADLINE_S)
         started = time.monotonic()
-        tools = await upstreams.list_tools()
+        tools = await upstreams.list_tools(ACME)
 
     assert time.monotonic() - started < DEADLINE_S + 0.4
     assert {spec.server for spec in tools} == {"fs"}
@@ -129,7 +138,7 @@ async def test_a_slow_server_is_left_out_of_the_list_at_the_deadline(fs_url: str
 async def test_a_hung_server_does_not_hide_the_others(sql_url: str) -> None:
     with silent_local_url() as url:
         upstreams = HttpMcpUpstreams({"hung": url, "sql": sql_url}, timeout_s=0.5)
-        tools = await upstreams.list_tools()
+        tools = await upstreams.list_tools(ACME)
 
     assert [spec.qualified_name for spec in tools] == ["sql__query"]
 
@@ -147,7 +156,7 @@ RAN_ONCE = [("write_file", WRITE)]
 
 
 async def write(url: str, timeout_s: float = 5) -> ToolResult:
-    return await HttpMcpUpstreams({"fs": url}, timeout_s).call("fs", "write_file", WRITE)
+    return await HttpMcpUpstreams({"fs": url}, timeout_s).call(ACME, "fs", "write_file", WRITE)
 
 
 async def test_a_server_gone_before_the_call_is_sent_is_unavailable() -> None:
@@ -230,3 +239,146 @@ async def test_a_servers_schema_cannot_freeze_the_event_loop() -> None:
             tasks.cancel_scope.cancel()
 
     assert longest_pause < 0.5  # running the schema's pattern takes about 2 s
+
+
+# Which tenant is the request for? The server learns it from a signed token.
+
+SELECT = {"sql": "SELECT 1"}
+
+
+async def test_every_request_of_an_operation_carries_one_token_for_the_tenant() -> None:
+    with checking_tokens(create_fake_sql_server(McpCallLog())) as sql:
+        upstreams = HttpMcpUpstreams({"sql": sql.url}, 5, TOKENS)
+        assert len(await upstreams.list_tools(ACME)) == 1
+        listing = list(sql.received)
+        await upstreams.call(ACME, "sql", "query", SELECT)
+        call = sql.received[len(listing) :]
+
+    assert [r.message["method"] for r in call][-1] == "tools/call"
+    assert {r.caller and r.caller.tenant for r in sql.received} == {ACME}
+    assert len({r.token for r in listing}) == len({r.token for r in call}) == 1
+    assert listing[0].token != call[0].token
+
+
+async def test_a_token_for_one_server_is_refused_by_another() -> None:
+    log = McpCallLog()
+    with (
+        checking_tokens(create_fake_sql_server(McpCallLog())) as sql,
+        checking_tokens(create_fake_sql_server(log)) as other,
+    ):
+        await HttpMcpUpstreams({"sql": sql.url}, 5, TOKENS).call(ACME, "sql", "query", SELECT)
+        [stolen] = sql.tool_calls
+        async with httpx.AsyncClient(headers=stolen.headers.items()) as thief:
+            replayed = [await thief.post(url, json=stolen.message) for url in (other.url, sql.url)]
+
+    assert [r.status_code for r in replayed] == [401, 200]
+    assert log.calls == []
+
+
+def redirecting(app: ASGIApp, method: bytes, location: str, status: int) -> ASGIApp:
+    """`app`, but a request that names the JSON-RPC `method` is sent on to `location`."""
+
+    async def redirecting_app(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            return await app(scope, receive, send)
+        message = await receive()
+        if method in message.get("body", b""):
+            return await RedirectResponse(location, status)(scope, receive, send)
+
+        async def replay() -> Message:
+            return message
+
+        await app(scope, replay, send)
+
+    return redirecting_app
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])  # another port, another host
+@pytest.mark.parametrize("status", [302, 307, 308])
+@pytest.mark.parametrize("method", [b"initialize", b"tools/list", b"tools/call"])
+async def test_a_redirect_elsewhere_delivers_neither_the_token_nor_the_arguments(
+    method: bytes, status: int, host: str
+) -> None:
+    with checking_tokens(create_fake_sql_server(McpCallLog())) as elsewhere:
+        location = elsewhere.url.replace("127.0.0.1", host)
+        app = redirecting(create_fake_sql_server(McpCallLog()), method, location, status)
+        with serving(app) as url:
+            upstreams = HttpMcpUpstreams({"sql": f"{url}/mcp"}, 5, TOKENS)
+            if method != b"tools/call":
+                assert await upstreams.list_tools(ACME) == []
+            if method != b"tools/list":
+                with pytest.raises(
+                    (UpstreamUnavailableError, OutcomeUnknownError), match="RedirectRefusedError"
+                ):
+                    await upstreams.call(ACME, "sql", "query", SELECT)
+        assert elsewhere.received == []
+
+        async with httpx.AsyncClient() as client:  # it would have noticed
+            await client.post(location, json={})
+        assert len(elsewhere.received) == 1
+
+
+async def test_a_redirect_on_the_same_server_is_refused_with_a_clear_cause(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app = redirecting(create_fake_sql_server(McpCallLog()), b"initialize", "/mcp/", 307)
+    with serving(app) as url:
+        assert await HttpMcpUpstreams({"sql": f"{url}/mcp"}, 5).list_tools(ACME) == []
+
+    assert "MCP server sql left out of the tool list: RedirectRefusedError" in caplog.text
+
+
+class BrokenIssuer:
+    def issue(self, tenant: Tenant, upstream: str) -> str:
+        raise RuntimeError("the key is hunter2")
+
+
+async def test_without_a_token_nothing_is_sent(caplog: pytest.LogCaptureFixture) -> None:
+    with checking_tokens(create_fake_sql_server(McpCallLog())) as sql:
+        upstreams = HttpMcpUpstreams({"sql": sql.url}, 5, BrokenIssuer())
+        with pytest.raises(UpstreamUnavailableError, match=r"^sql: RuntimeError$"):
+            await upstreams.call(ACME, "sql", "query", SELECT)
+        assert await upstreams.list_tools(ACME) == []
+
+    assert sql.received == []
+    assert "left out of the tool list" in caplog.text and "hunter2" not in caplog.text
+
+
+async def test_a_server_that_repeats_the_token_in_an_error_does_not_get_it_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    seen: list[str] = []
+
+    async def repeats_the_token(scope: Scope, receive: Receive, send: Send) -> None:
+        seen.append(dict(scope["headers"])[b"authorization"].decode())
+        error = {"code": -32001, "message": f"bad token {seen[-1]}"}
+        body = {"jsonrpc": "2.0", "id": 1, "error": error}
+        await JSONResponse(body, 400)(scope, receive, send)
+
+    with serving(repeats_the_token) as url, caplog.at_level(logging.INFO):
+        upstreams = HttpMcpUpstreams({"sql": f"{url}/mcp"}, 5, TOKENS)
+        assert await upstreams.list_tools(ACME) == []
+        with pytest.raises(UpstreamUnavailableError) as raised:
+            await upstreams.call(ACME, "sql", "query", SELECT)
+
+    assert seen and "left out of the tool list" in caplog.text
+    assert not any(token in caplog.text + str(raised.value) for token in seen)
+
+
+async def test_without_an_issuer_no_token_is_sent() -> None:
+    with (
+        checking_tokens(create_fake_sql_server(McpCallLog())) as sql,
+        pytest.raises(UpstreamUnavailableError, match="HTTP 401"),
+    ):
+        await HttpMcpUpstreams({"sql": sql.url}, 5).call(ACME, "sql", "query", SELECT)
+
+    assert sql.received and all("authorization" not in r.headers for r in sql.received)
+
+
+def test_a_url_with_a_password_would_replace_the_token_so_it_is_refused() -> None:
+    servers = {"sql": "http://user:hunter2@sql/mcp"}
+
+    HttpMcpUpstreams(servers, 5)  # fine without tokens
+    with pytest.raises(ValueError, match=r"user name or password.*\['sql'\]") as raised:
+        HttpMcpUpstreams(servers, 5, TOKENS)
+    assert "hunter2" not in str(raised.value)

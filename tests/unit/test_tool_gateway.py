@@ -47,17 +47,21 @@ class FakeUpstreams:
         servers: tuple[str, ...] = ("sql", "fs"),
     ) -> None:
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
+        self.tenants: list[Tenant] = []  # who each call was made for
         self._result = result
         self._failure = failure
         self._servers = servers
 
-    async def list_tools(self) -> Sequence[ToolSpec]:
+    async def list_tools(self, tenant: Tenant) -> Sequence[ToolSpec]:
         return [ToolSpec("sql", "query", "Run SQL", {"type": "object"})]
 
-    async def call(self, server: str, tool: str, arguments: Mapping[str, Any]) -> ToolResult:
+    async def call(
+        self, tenant: Tenant, server: str, tool: str, arguments: Mapping[str, Any]
+    ) -> ToolResult:
         if server not in self._servers:
             raise UnknownToolError(f"no MCP server named {server!r}")
         self.calls.append((server, tool, dict(arguments)))
+        self.tenants.append(tenant)
         if self._failure is not None:
             raise self._failure
         return self._result
@@ -109,6 +113,7 @@ async def test_an_allowed_call_is_forwarded_and_audited_before_and_after() -> No
 
     assert result == OK
     assert upstreams.calls == [("sql", "query", {"sql": "SELECT 1"})]
+    assert upstreams.tenants == [ACME]
     decided, completed = await actions(store)
     assert decided["action"] == "tool.call.decided"
     assert decided["details"] == {

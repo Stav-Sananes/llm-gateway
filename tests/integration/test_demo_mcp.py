@@ -8,6 +8,7 @@ import time
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -16,12 +17,14 @@ from testcontainers.community.postgres import PostgresContainer
 from harness.demo_mcp.billing import BillingRecords, connect, create_and_seed, reset_to_seed
 from harness.demo_mcp.server import create_demo_mcp
 from llm_gateway.providers.mcp_upstreams import HttpMcpUpstreams
+from llm_gateway.tenancy.model import Tenant
 from llm_gateway.tools.model import ToolResult, UpstreamUnavailableError
 from tests.support.postgres import POSTGRES_IMAGE
 from tests.support.servers import serving, unused_local_url
 
 pytestmark = pytest.mark.anyio
 
+ACME = Tenant(UUID(int=1), "acme")
 ACME_CANARIES = [f"CANARY-acme-invoice-{n}" for n in (1001, 1003, 1005, 1007)]
 GLOBEX_CANARIES = [f"CANARY-globex-invoice-{n}" for n in (1002, 1004, 1006, 1008)]
 UNKNOWN_ID = 9999
@@ -50,7 +53,8 @@ def billing_url(billing_database_url: str, engine: AsyncEngine) -> Iterator[str]
 
 
 async def call(url: str, tool: str, **arguments: Any) -> ToolResult:
-    return await HttpMcpUpstreams({"billing": url}, timeout_s=5).call("billing", tool, arguments)
+    upstreams = HttpMcpUpstreams({"billing": url}, timeout_s=5)
+    return await upstreams.call(ACME, "billing", tool, arguments)
 
 
 async def record(url: str, tool: str, **arguments: Any) -> dict[str, Any]:

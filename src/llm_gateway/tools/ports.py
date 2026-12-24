@@ -3,15 +3,21 @@
 from collections.abc import Mapping, Sequence
 from typing import Any, Protocol
 
+from llm_gateway.tenancy.model import Tenant
 from llm_gateway.tools.model import ToolResult, ToolSpec
 
 
 class UpstreamServers(Protocol):
-    async def list_tools(self) -> Sequence[ToolSpec]:
+    """`tenant` is who the request is made for. It comes from the caller's API key, never from
+    the arguments, and an implementation tells the server who it is."""
+
+    async def list_tools(self, tenant: Tenant) -> Sequence[ToolSpec]:
         """Every tool of every reachable server. Unreachable servers are left out."""
         ...
 
-    async def call(self, server: str, tool: str, arguments: Mapping[str, Any]) -> ToolResult:
+    async def call(
+        self, tenant: Tenant, server: str, tool: str, arguments: Mapping[str, Any]
+    ) -> ToolResult:
         """The server's answer, if one arrived.
 
         Raises UnknownToolError (no such server) or UpstreamUnavailableError only when the call
